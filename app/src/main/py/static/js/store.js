@@ -1,4 +1,4 @@
-// Global Fallback Cover Image
+﻿// Global Fallback Cover Image
 window.FALLBACK_IMG = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%231e1b4b'/><circle cx='100' cy='100' r='75' fill='%230f172a'/><circle cx='100' cy='100' r='55' fill='none' stroke='%23334155' stroke-width='3'/><circle cx='100' cy='100' r='35' fill='none' stroke='%23475569' stroke-width='2'/><circle cx='100' cy='100' r='20' fill='%237c3aed'/><circle cx='100' cy='100' r='6' fill='%23ffffff'/></svg>";
 var FALLBACK_IMG = window.FALLBACK_IMG;
 
@@ -280,7 +280,7 @@ const Store = {
     // id lookups for likedSongs / downloadedTracks.
     //
     // Both were linear `.some()` scans, and both are called per rendered row
-    // and once per track when the queue is mirrored to native — so a large
+    // and once per track when the queue is mirrored to native ΓÇö so a large
     // library turned every render and every track change into tens of
     // thousands of string comparisons. The index rebuilds itself whenever the
     // array is replaced or changes length, so callers can keep assigning these

@@ -1,4 +1,4 @@
-// Hash-based SPA router
+﻿// Hash-based SPA router
 const Router = {
     currentRoute: '/',
     

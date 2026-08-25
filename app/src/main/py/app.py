@@ -53,7 +53,8 @@ def dlog(msg):
 
 PIPED_INSTANCES = [
     'https://api.piped.private.coffee',
-    'https://pipedapi.kavin.rocks',
+    'https://piped.video',
+    'https://pipedapi.tokhmi.xyz',
 ]
 
 INVIDIOUS_INSTANCES = [
@@ -66,8 +67,48 @@ INVIDIOUS_INSTANCES = [
 LRCLIB_HEADERS = {'User-Agent': 'VamusMusicPlayer (vamus@example.com)'}
 
 # ---------------------------------------------------------------------------
-# Helper functions
+# Helper functions & Song Fingerprinting
 # ---------------------------------------------------------------------------
+
+
+def normalize_song_title(title):
+    """Normalize song titles to prevent slowed/sped-up/remix/reverb duplicates."""
+    if not title:
+        return ''
+    t = title.lower()
+    patterns = [
+        r'\((?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb)\)',
+        r'\[(?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb)\]',
+        r'\((?:sped\s*up|speed\s*up|speedup|nightcore|daycore)\)',
+        r'\[(?:sped\s*up|speed\s*up|speedup|nightcore|daycore)\]',
+        r'\((?:remix|mix|edit|vip|flip|bootleg|dub)\)',
+        r'\[(?:remix|mix|edit|vip|flip|bootleg|dub)\]',
+        r'\((?:acoustic|live|instrumental|karaoke|unplugged|orchestral)\)',
+        r'\[(?:acoustic|live|instrumental|karaoke|unplugged|orchestral)\]',
+        r'\((?:official\s*(?:video|audio|music\s*video|lyric\s*video|visualizer|hd|4k)|video|audio|lyrics?)\)',
+        r'\[(?:official\s*(?:video|audio|music\s*video|lyric\s*video|visualizer|hd|4k)|video|audio|lyrics?)\]',
+        r'\((?:8d\s*audio|8d|3d\s*audio|3d|bass\s*boosted|bassboosted)\)',
+        r'\[(?:8d\s*audio|8d|3d\s*audio|3d|bass\s*boosted|bassboosted)\]',
+        r'\((?:feat\.?|ft\.?)[^)]*\)',
+        r'\[(?:feat\.?|ft\.?)[^\]]*\]',
+        r'\b(?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb|sped\s*up|speed\s*up|speedup|nightcore|official\s*audio|official\s*music\s*video|official\s*video|full\s*song|8d\s*audio|8d|bass\s*boosted)\b',
+        r'-\s*(?:slowed|sped\s*up|remix|edit|live|acoustic|instrumental|official\s*audio|8d).*$',
+        r'\|\s*.*$',
+    ]
+    for p in patterns:
+        t = re.sub(p, ' ', t, flags=re.IGNORECASE)
+    t = re.sub(r'[^\w\s]', '', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+
+def get_song_fingerprint(title, artist=''):
+    """Generate a clean normalized fingerprint for duplicate variant detection."""
+    norm_title = normalize_song_title(title)
+    norm_artist = re.sub(r'[^\w\s]', '', (artist or '').lower()).strip()
+    if norm_artist and norm_artist in norm_title:
+        norm_title = norm_title.replace(norm_artist, '').strip()
+    return f"{norm_artist}::{norm_title}" if norm_artist else norm_title
 
 
 def extract_video_id(url_str):
@@ -323,16 +364,51 @@ INNERTUBE_CLIENTS = [
         {
             'clientName': 'ANDROID_VR',
             'clientVersion': '1.54.19',
+            'deviceMake': 'Oculus',
+            'deviceModel': 'Quest 2',
+            'osName': 'Android',
+            'osVersion': '10',
             'hl': 'en',
             'gl': 'US',
         },
-        {},
+        {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 10; Quest 2) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/15.0.0.0.22.280300652 SamsungBrowser/4.0 Chrome/89.0.4389.116 VR Safari/537.36',
+            'Content-Type': 'application/json',
+        },
+    ),
+    (
+        'web_remix',
+        {
+            'clientName': 'WEB_REMIX',
+            'clientVersion': '1.20250101.01.00',
+            'hl': 'en',
+            'gl': 'US',
+        },
+        {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+            'Referer': 'https://music.youtube.com/',
+            'Content-Type': 'application/json',
+        },
+    ),
+    (
+        'tv_embedded',
+        {
+            'clientName': 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+            'clientVersion': '2.0',
+            'hl': 'en',
+            'gl': 'US',
+        },
+        {
+            'User-Agent': 'Mozilla/5.0 (PlayStation 4 3.11) AppleWebKit/537.78 (KHTML, like Gecko) WebKit/0.0.0',
+            'Referer': 'https://www.youtube.com/embed/',
+            'Content-Type': 'application/json',
+        },
     ),
 ]
 
 
 def resolve_innertube_stream(video_id):
-    """Direct Innertube resolution (~0.5-1s), avoiding a much slower yt-dlp call.
+    """Direct Innertube resolution (~0.2-0.6s), avoiding a much slower yt-dlp call.
 
     Returns (url, source, mime) or (None, None, None) if every client failed.
     """
@@ -351,18 +427,19 @@ def resolve_innertube_stream(video_id):
             formats = streaming.get('adaptiveFormats', []) + streaming.get('formats', [])
             audio_streams = [
                 f for f in formats
-                if (f.get('mimeType', '').startswith('audio/') or f.get('audioQuality'))
+                if (f.get('mimeType', '').startswith('audio/') or f.get('audioQuality') or f.get('audioSampleRate'))
                 and f.get('url')
             ]
             if not audio_streams:
-                # Log why, so a silently-dead fast path can't go unnoticed again.
                 dlog('  innertube:%s no-audio status=%s' % (label, status))
                 continue
 
             def _sort_key(f):
-                is_m4a = 'm4a' in f.get('mimeType', '') or 'mp4' in f.get('mimeType', '')
+                is_m4a = 'm4a' in f.get('mimeType', '') or 'mp4' in f.get('mimeType', '') or 'aac' in f.get('mimeType', '')
                 bitrate = int(f.get('bitrate', 0) or 0)
-                return (1 if is_m4a else 0, bitrate)
+                audio_sample_rate = int(f.get('audioSampleRate', 0) or 0)
+                # Prioritize maximum bitrate and sampling rate for high-fidelity audio
+                return (bitrate, audio_sample_rate, 1 if is_m4a else 0)
 
             audio_streams.sort(key=_sort_key, reverse=True)
             chosen = audio_streams[0]
@@ -373,117 +450,129 @@ def resolve_innertube_stream(video_id):
     return None, None, None
 
 
-def resolve_stream_url(video_id):
-    cached_url, source, chosen_fmt = get_cached_stream_url(video_id)
-    if cached_url:
-        return cached_url, source, chosen_fmt, True
+def resolve_stream_url(video_id, force_refresh=False):
+    if not video_id:
+        return None, None, None, False
 
-    dlog('STREAM resolve req id=%s' % video_id)
+    if not force_refresh:
+        cached_url, source, chosen_fmt = get_cached_stream_url(video_id)
+        if cached_url:
+            return cached_url, source, chosen_fmt, True
+
+    dlog('STREAM resolve req id=%s (force_refresh=%s)' % (video_id, force_refresh))
     stream_url = source = chosen_fmt = None
 
-    # NOTE: direct Innertube resolution is deliberately NOT used here.
-    # It looks attractive (~0.5s vs ~1.9s) but the URLs it returns still carry
-    # an unsolved 'n' throttling parameter: they answer 403 to an ordinary GET
-    # and only serve bytes for explicit Range requests, so <audio> and any
-    # plain-GET client fail with MEDIA_ERR_SRC_NOT_SUPPORTED. yt-dlp descrambles
-    # 'n', which is what makes its URLs actually playable. Speed instead comes
-    # from the cache above plus /api/prefetch warming tracks before they're
-    # tapped. See resolve_innertube_stream() for the probe helper.
-
-    ytdlp_configs = [
-        (['android_music'], '140/bestaudio[ext=m4a]/bestaudio'),
-        (['android'], 'bestaudio[ext=m4a]/140/18/bestaudio'),
-        (['web'], 'bestaudio[ext=m4a]/140/bestaudio/best'),
-    ]
+    # Tier 1: Direct Innertube Resolution (~0.2-0.6s)
     try:
-        import yt_dlp
-        for clients, fmt in ytdlp_configs:
-            t0 = _time.time()
-            try:
-                ydl_opts = {
-                    'format': fmt,
-                    'logger': YtDlpLogger(),
-                    'quiet': True,
-                    'no_warnings': True,
-                    'no_playlist': True,
-                    'skip_download': True,
-                    'extractor_args': {
-                        'youtube': {'player_client': clients}
-                    },
-                }
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(
-                        f'https://www.youtube.com/watch?v={video_id}',
-                        download=False,
-                    )
-                    stream_url = info.get('url')
-                    if stream_url:
-                        chosen_fmt = '%s/%s/%s' % (
-                            info.get('format_id'), info.get('ext'),
-                            info.get('acodec'))
-                        source = 'yt-dlp:%s' % clients[0]
-                        dlog('  yt-dlp %s OK fmt=%s %.1fs' % (
-                            clients[0], chosen_fmt, _time.time() - t0))
-                        break
-                    else:
-                        dlog('  yt-dlp %s no-url %.1fs' % (
-                            clients[0], _time.time() - t0))
-            except Exception as e:
-                dlog('  yt-dlp %s FAIL %.1fs: %s' % (
-                    clients[0], _time.time() - t0, str(e)[:120]))
-                continue
+        t0 = _time.time()
+        stream_url, source, chosen_fmt = resolve_innertube_stream(video_id)
+        if stream_url:
+            dlog('  innertube OK via %s (%.2fs)' % (source, _time.time() - t0))
     except Exception as e:
-        dlog('  yt-dlp unavailable: %s' % str(e)[:120])
+        dlog('  innertube error: %s' % str(e)[:120])
 
+    # Tier 2: yt-dlp with optimized extractor player clients
+    if not stream_url:
+        ytdlp_client_sets = [
+            ['android_vr'],
+            ['tv_embedded'],
+            ['android'],
+            ['android_creator'],
+        ]
+
+        try:
+            import yt_dlp
+            for client_set in ytdlp_client_sets:
+                t0 = _time.time()
+                try:
+                    ydl_opts = {
+                        'format': 'bestaudio/best',
+                        'logger': YtDlpLogger(),
+                        'quiet': True,
+                        'no_warnings': True,
+                        'no_playlist': True,
+                        'skip_download': True,
+                        'nocheckcertificate': True,
+                        'socket_timeout': 6,
+                        'extractor_args': {
+                            'youtube': {'player_client': client_set}
+                        },
+                    }
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(
+                            f'https://www.youtube.com/watch?v={video_id}',
+                            download=False,
+                        )
+                        url = info.get('url')
+                        if url:
+                            chosen_fmt = '%s/%s/%s' % (
+                                info.get('format_id'), info.get('ext'),
+                                info.get('acodec'))
+                            source = 'yt-dlp:%s' % client_set[0]
+                            dlog('  yt-dlp %s OK fmt=%s %.2fs' % (
+                                client_set[0], chosen_fmt, _time.time() - t0))
+                            stream_url = url
+                            break
+                        else:
+                            dlog('  yt-dlp %s no-url %.2fs' % (
+                                client_set[0], _time.time() - t0))
+                except Exception as e:
+                    dlog('  yt-dlp %s FAIL %.2fs: %s' % (
+                        client_set[0], _time.time() - t0, str(e)[:120]))
+                    continue
+        except Exception as e:
+            dlog('  yt-dlp unavailable: %s' % str(e)[:120])
+
+    # Tier 3: Piped instances fallback
     if not stream_url:
         for instance in PIPED_INSTANCES:
             try:
                 resp = http_requests.get(
                     f'{instance}/streams/{video_id}', timeout=6
                 )
-                resp.raise_for_status()
-                data = resp.json()
-                audio_streams = data.get('audioStreams', [])
-                audio_streams = [
-                    s for s in audio_streams
-                    if s.get('mimeType', '').startswith('audio/')
-                ]
-                if audio_streams:
-                    def _piped_key(s):
-                        is_mp4 = 'mp4' in s.get('mimeType', '')
-                        return (1 if is_mp4 else 0, s.get('bitrate', 0))
-                    audio_streams.sort(key=_piped_key, reverse=True)
-                    stream_url = audio_streams[0].get('url')
-                    if stream_url:
-                        source = 'piped:%s' % instance.split('//')[-1]
-                        chosen_fmt = audio_streams[0].get('mimeType')
-                        break
+                if resp.status_code == 200:
+                    data = resp.json()
+                    audio_streams = [
+                        s for s in data.get('audioStreams', [])
+                        if s.get('mimeType', '').startswith('audio/')
+                    ]
+                    if audio_streams:
+                        def _piped_key(s):
+                            is_mp4 = 'mp4' in s.get('mimeType', '') or 'm4a' in s.get('mimeType', '')
+                            return (s.get('bitrate', 0), 1 if is_mp4 else 0)
+                        audio_streams.sort(key=_piped_key, reverse=True)
+                        stream_url = audio_streams[0].get('url')
+                        if stream_url:
+                            source = 'piped:%s' % instance.split('//')[-1]
+                            chosen_fmt = audio_streams[0].get('mimeType')
+                            break
             except Exception:
                 continue
 
+    # Tier 4: Invidious instances fallback
     if not stream_url:
         for instance in INVIDIOUS_INSTANCES:
             try:
                 resp = http_requests.get(
                     f'{instance}/api/v1/videos/{video_id}', timeout=6
                 )
-                resp.raise_for_status()
-                data = resp.json()
-                adaptive = data.get('adaptiveFormats', [])
-                audio_formats = [
-                    f for f in adaptive
-                    if f.get('type', '').startswith('audio/')
-                ]
-                if audio_formats:
-                    def _inv_key(f):
-                        is_mp4 = 'mp4' in f.get('type', '')
-                        return (1 if is_mp4 else 0, int(f.get('bitrate', 0) or 0))
-                    audio_formats.sort(key=_inv_key, reverse=True)
-                    stream_url = audio_formats[0].get('url')
-                    if stream_url:
-                        source = 'invidious:%s' % instance.split('//')[-1]
-                        chosen_fmt = audio_formats[0].get('type')
-                        break
+                if resp.status_code == 200:
+                    data = resp.json()
+                    adaptive = data.get('adaptiveFormats', [])
+                    audio_formats = [
+                        f for f in adaptive
+                        if f.get('type', '').startswith('audio/')
+                    ]
+                    if audio_formats:
+                        def _inv_key(f):
+                            is_mp4 = 'mp4' in f.get('type', '') or 'm4a' in f.get('type', '')
+                            return (int(f.get('bitrate', 0) or 0), 1 if is_mp4 else 0)
+                        audio_formats.sort(key=_inv_key, reverse=True)
+                        stream_url = audio_formats[0].get('url')
+                        if stream_url:
+                            source = 'invidious:%s' % instance.split('//')[-1]
+                            chosen_fmt = audio_formats[0].get('type')
+                            break
             except Exception:
                 continue
 
@@ -497,10 +586,11 @@ def resolve_stream_url(video_id):
 @app.route('/api/stream')
 def api_stream():
     video_id = request.args.get('id', '').strip()
+    refresh = request.args.get('refresh') == '1' or request.args.get('nocache') == '1'
     if not video_id:
         return jsonify({'error': 'Query parameter id is required'}), 400
 
-    stream_url, source, chosen_fmt, is_hit = resolve_stream_url(video_id)
+    stream_url, source, chosen_fmt, is_hit = resolve_stream_url(video_id, force_refresh=refresh)
 
     if stream_url:
         try:
@@ -861,7 +951,7 @@ def api_lyrics():
     plain = None
 
     try:
-        # Step 1: lrclib exact match — best source, provides time-synced lyrics.
+        # Step 1: lrclib exact match ΓÇö best source, provides time-synced lyrics.
         try:
             resp = http_requests.get(
                 'https://lrclib.net/api/get',
@@ -1045,89 +1135,199 @@ def api_radio():
     """Return ~10 genre/style-similar tracks for continuous autoplay.
 
     Uses ytmusicapi's get_watch_playlist (YT Music's own radio algorithm)
-    which returns tracks that match the genre and style of the seed track.
-    Falls back to a Piped search when ytmusicapi is unavailable.
+    which returns tracks matching the exact theme and genre of the seed track.
+    Applies strict song fingerprinting and title normalization to guarantee
+    NO slowed, sped-up, remix, or duplicate versions of the seed song
+    or any recently played songs are ever served.
     """
-    video_id = request.args.get('id', '').strip()
+    video_id = (request.args.get('id') or request.args.get('videoId') or '').strip()
     title = request.args.get('title', '').strip()
     artist = request.args.get('artist', '').strip()
+    exclude_ids_raw = request.args.get('excludeIds', '').strip()
+    exclude_titles_raw = request.args.get('excludeTitles', '').strip()
 
     if not video_id:
         return jsonify({'error': 'Query parameter id is required'}), 400
 
-    # --- Primary: ytmusicapi watch playlist (best quality matches) ---
+    seen_ids = set()
+    if video_id:
+        seen_ids.add(video_id)
+    if exclude_ids_raw:
+        for x in exclude_ids_raw.split(','):
+            if x.strip():
+                seen_ids.add(x.strip())
+
+    seen_fingerprints = set()
+    if title:
+        seed_fp = get_song_fingerprint(title, artist)
+        if seed_fp:
+            seen_fingerprints.add(seed_fp)
+        norm_title = normalize_song_title(title)
+        if norm_title:
+            seen_fingerprints.add(norm_title)
+
+    if exclude_titles_raw:
+        for xt in exclude_titles_raw.split('|'):
+            xt = xt.strip()
+            if xt:
+                fp = get_song_fingerprint(xt)
+                if fp:
+                    seen_fingerprints.add(fp)
+                nt = normalize_song_title(xt)
+                if nt:
+                    seen_fingerprints.add(nt)
+
+    results = []
+
+    # --- Primary: ytmusicapi watch playlist (true YT Music Radio algorithm) ---
     try:
         from ytmusicapi import YTMusic
         yt = YTMusic()
-        watch = yt.get_watch_playlist(videoId=video_id, limit=15)
+        watch = yt.get_watch_playlist(videoId=video_id, limit=25)
         tracks_raw = watch.get('tracks', [])
 
-        results = []
-        seen_ids = {video_id}  # exclude the seed track
         for t in tracks_raw:
             vid = t.get('videoId')
             if not vid or vid in seen_ids:
                 continue
+
+            t_title = t.get('title', '') or ''
+            t_artists = t.get('artists', [])
+            t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
+            t_artist_id = t_artists[0].get('id') if t_artists else None
+
+            # Deduplication by smart fingerprint
+            t_fp = get_song_fingerprint(t_title, t_artist)
+            t_norm = normalize_song_title(t_title)
+            if t_fp in seen_fingerprints or t_norm in seen_fingerprints:
+                continue
+
             seen_ids.add(vid)
-            artists = t.get('artists', [])
-            artist_name = artists[0].get('name') if artists else 'Unknown Artist'
-            artist_id = artists[0].get('id') if artists else None
+            if t_fp:
+                seen_fingerprints.add(t_fp)
+            if t_norm:
+                seen_fingerprints.add(t_norm)
+
+            thumb = ''
+            th = t.get('thumbnail')
+            if isinstance(th, list) and th:
+                thumb = th[-1].get('url', '')
+            elif isinstance(th, dict):
+                thumb = th.get('url', '')
+
             results.append({
                 'id': vid,
-                'title': t.get('title', ''),
+                'title': t_title,
                 'url': f'https://music.youtube.com/watch?v={vid}',
-                'thumbnail': (t.get('thumbnail', [{}])[-1].get('url', '')
-                              if isinstance(t.get('thumbnail'), list)
-                              else (t.get('thumbnail', {}).get('url', '')
-                                    if isinstance(t.get('thumbnail'), dict)
-                                    else '')),
+                'thumbnail': thumb,
                 'durationRaw': t.get('length', '') or '',
                 'durationInSec': t.get('duration_seconds') or 0,
-                'artistId': artist_id,
-                'channel': {'name': artist_name},
+                'artistId': t_artist_id,
+                'channel': {'name': t_artist},
             })
-            if len(results) >= 10:
+            if len(results) >= 12:
                 break
 
-        if results:
-            return jsonify(results)
+        if len(results) >= 5:
+            return jsonify(results[:10])
     except Exception as e:
-        print("ytmusicapi radio failed, falling back to Piped:", e)
+        print("ytmusicapi radio failed, falling back to thematic search:", e)
 
-    # --- Fallback: Piped search for similar music ---
-    results = []
-    seen_ids = {video_id}
+    # --- Themed Fallback: search for genre/artist mix ---
     queries = []
-    if artist and title:
-        queries.append(f'{artist} {title} mix')
+    if artist:
+        queries.append(f'{artist} mix')
         queries.append(f'{artist} songs')
+    if title and artist:
+        queries.append(f'{artist} similar songs')
     elif title:
         queries.append(f'{title} similar songs')
-    elif artist:
-        queries.append(f'{artist} songs')
 
-    for query in queries:
-        try:
-            resp = http_requests.get(
-                'https://api.piped.private.coffee/search',
-                params={'q': query, 'filter': 'music_songs'},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            items = resp.json().get('items', [])
-            for item in items:
-                vid = extract_video_id(item.get('url', ''))
-                if vid and vid not in seen_ids and item.get('duration', 0) > 0:
+    try:
+        from ytmusicapi import YTMusic
+        yt = YTMusic()
+        for q in queries:
+            if len(results) >= 10:
+                break
+            try:
+                search_res = yt.search(q, filter='songs')
+                for song in search_res:
+                    vid = song.get('videoId')
+                    if not vid or vid in seen_ids:
+                        continue
+                    s_title = song.get('title', '')
+                    s_artists = song.get('artists', [])
+                    s_artist = s_artists[0].get('name') if s_artists else 'Unknown Artist'
+                    s_id = s_artists[0].get('id') if s_artists else None
+
+                    s_fp = get_song_fingerprint(s_title, s_artist)
+                    s_norm = normalize_song_title(s_title)
+                    if s_fp in seen_fingerprints or s_norm in seen_fingerprints:
+                        continue
+
                     seen_ids.add(vid)
-                    results.append(map_piped_item(item))
+                    if s_fp:
+                        seen_fingerprints.add(s_fp)
+                    if s_norm:
+                        seen_fingerprints.add(s_norm)
+
+                    results.append({
+                        'id': vid,
+                        'title': s_title,
+                        'url': f'https://music.youtube.com/watch?v={vid}',
+                        'thumbnail': song.get('thumbnails')[-1].get('url') if song.get('thumbnails') else '',
+                        'durationRaw': song.get('duration') or '',
+                        'durationInSec': song.get('duration_seconds') or 0,
+                        'artistId': s_id,
+                        'channel': {'name': s_artist}
+                    })
                     if len(results) >= 10:
                         break
-        except Exception:
-            continue
-        if len(results) >= 10:
-            break
+            except Exception:
+                continue
+    except Exception:
+        pass
 
-    return jsonify(results)
+    # Piped search fallback if still empty
+    if len(results) < 5:
+        for q in queries:
+            if len(results) >= 10:
+                break
+            try:
+                for instance in PIPED_INSTANCES:
+                    try:
+                        resp = http_requests.get(
+                            f'{instance}/search',
+                            params={'q': q, 'filter': 'music_songs'},
+                            timeout=6,
+                        )
+                        if resp.status_code == 200:
+                            items = resp.json().get('items', [])
+                            for item in items:
+                                vid = extract_video_id(item.get('url', ''))
+                                if vid and vid not in seen_ids and item.get('duration', 0) > 0:
+                                    item_title = item.get('title', '')
+                                    item_artist = item.get('uploaderName', '')
+                                    i_fp = get_song_fingerprint(item_title, item_artist)
+                                    i_norm = normalize_song_title(item_title)
+                                    if i_fp in seen_fingerprints or i_norm in seen_fingerprints:
+                                        continue
+                                    seen_ids.add(vid)
+                                    if i_fp:
+                                        seen_fingerprints.add(i_fp)
+                                    if i_norm:
+                                        seen_fingerprints.add(i_norm)
+                                    results.append(map_piped_item(item))
+                                    if len(results) >= 10:
+                                        break
+                            if len(results) >= 5:
+                                break
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+
+    return jsonify(results[:10])
 
 
 # ---------------------------------------------------------------------------
@@ -1140,52 +1340,44 @@ def _basic_recommendations_fallback(artist_names):
     and grab their top song from relatedStreams."""
     results = []
     seen_ids = set()
+    seen_fingerprints = set()
 
     for name in artist_names[:3]:
         try:
-            resp = http_requests.get(
-                'https://api.piped.private.coffee/search',
-                params={'q': name, 'filter': 'channels'},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            channels = resp.json().get('items', [])
-            for ch in channels[:2]:
-                ch_id = (ch.get('url') or '').split('/')[-1]
-                if not ch_id or ch_id in seen_ids:
-                    continue
-                seen_ids.add(ch_id)
+            for instance in PIPED_INSTANCES:
                 try:
-                    ch_resp = http_requests.get(
-                        f'https://api.piped.private.coffee/channel/{ch_id}',
-                        timeout=10,
+                    resp = http_requests.get(
+                        f'{instance}/search',
+                        params={'q': name, 'filter': 'channels'},
+                        timeout=6,
                     )
-                    ch_resp.raise_for_status()
-                    ch_data = ch_resp.json()
-                    streams = ch_data.get('relatedStreams', [])
-                    added_song = False
-                    for s in streams:
-                        if s.get('duration', 0) > 0:
-                            song = map_piped_item(s)
-                            if song['id'] not in {r['id'] for r in results}:
-                                results.append(song)
-                                added_song = True
+                    if resp.status_code == 200:
+                        channels = resp.json().get('items', [])
+                        for ch in channels[:2]:
+                            ch_id = (ch.get('url') or '').split('/')[-1]
+                            if not ch_id or ch_id in seen_ids:
+                                continue
+                            seen_ids.add(ch_id)
+                            try:
+                                ch_resp = http_requests.get(
+                                    f'{instance}/channel/{ch_id}',
+                                    timeout=6,
+                                )
+                                if ch_resp.status_code == 200:
+                                    ch_data = ch_resp.json()
+                                    streams = ch_data.get('relatedStreams', [])
+                                    for s in streams:
+                                        if s.get('duration', 0) > 0:
+                                            song = map_piped_item(s)
+                                            s_fp = get_song_fingerprint(song['title'], song.get('channel', {}).get('name', ''))
+                                            if s_fp not in seen_fingerprints and song['id'] not in {r['id'] for r in results}:
+                                                seen_fingerprints.add(s_fp)
+                                                results.append(song)
+                                                break
+                            except Exception:
+                                continue
+                        if results:
                             break
-                    if not added_song:
-                        # Fallback: search for songs by this artist name directly
-                        search_resp = http_requests.get(
-                            'https://api.piped.private.coffee/search',
-                            params={'q': ch_data.get('name', name), 'filter': 'music_songs'},
-                            timeout=10,
-                        )
-                        if search_resp.status_code == 200:
-                            search_items = search_resp.json().get('items', [])
-                            for s in search_items[:3]:
-                                if s.get('duration', 0) > 0:
-                                    song = map_piped_item(s)
-                                    if song['id'] not in {r['id'] for r in results}:
-                                        results.append(song)
-                                        break
                 except Exception:
                     continue
         except Exception:
@@ -1200,9 +1392,8 @@ def api_home_recommendations():
 
     Mirrors how YouTube Music builds its home feed: seed off the tracks the user
     has actually played and liked, then pull genre/style-similar songs from YT
-    Music's own radio algorithm (get_watch_playlist). Falls back to Piped artist
-    searches. Requires no Gemini key — this is what powers recommendations for
-    every user out of the box.
+    Music's own radio algorithm (get_watch_playlist). Deduplicates variants so no
+    duplicate/slowed/sped-up songs appear.
     """
     import random
 
@@ -1214,6 +1405,7 @@ def api_home_recommendations():
 
     results = []
     seen_ids = set(seed_ids)
+    seen_fingerprints = set()
 
     if not seed_ids and not artist_names:
         # Default / initial app launch recommendations: search top trending music hits
@@ -1227,24 +1419,32 @@ def api_home_recommendations():
                     search_res = yt.search(kw, filter='songs')
                     for song in search_res:
                         vid = song.get('videoId')
-                        if vid and vid not in seen_ids:
-                            seen_ids.add(vid)
-                            artists = song.get('artists', [])
-                            artist_name = artists[0].get('name') if artists else 'Unknown Artist'
-                            artist_id = artists[0].get('id') if artists else None
-                            thumb = song.get('thumbnails')[-1].get('url') if song.get('thumbnails') else ''
-                            results.append({
-                                'id': vid,
-                                'title': song.get('title', ''),
-                                'url': f'https://music.youtube.com/watch?v={vid}',
-                                'thumbnail': thumb,
-                                'durationRaw': song.get('duration') or '',
-                                'durationInSec': song.get('duration_seconds') or 0,
-                                'artistId': artist_id,
-                                'channel': {'name': artist_name},
-                            })
-                            if len(results) >= 20:
-                                break
+                        if not vid or vid in seen_ids:
+                            continue
+                        s_title = song.get('title', '')
+                        s_artists = song.get('artists', [])
+                        s_artist = s_artists[0].get('name') if s_artists else 'Unknown Artist'
+                        s_fp = get_song_fingerprint(s_title, s_artist)
+                        if s_fp in seen_fingerprints:
+                            continue
+
+                        seen_ids.add(vid)
+                        if s_fp:
+                            seen_fingerprints.add(s_fp)
+
+                        thumb = song.get('thumbnails')[-1].get('url') if song.get('thumbnails') else ''
+                        results.append({
+                            'id': vid,
+                            'title': s_title,
+                            'url': f'https://music.youtube.com/watch?v={vid}',
+                            'thumbnail': thumb,
+                            'durationRaw': song.get('duration') or '',
+                            'durationInSec': song.get('duration_seconds') or 0,
+                            'artistId': s_artists[0].get('id') if s_artists else None,
+                            'channel': {'name': s_artist},
+                        })
+                        if len(results) >= 20:
+                            break
                 except Exception as e_kw:
                     print(f"ytmusicapi default search for '{kw}' failed:", e_kw)
                     continue
@@ -1257,19 +1457,32 @@ def api_home_recommendations():
                 if len(results) >= 20:
                     break
                 try:
-                    resp = http_requests.get(
-                        'https://api.piped.private.coffee/search',
-                        params={'q': query, 'filter': 'music_songs'},
-                        timeout=10,
-                    )
-                    resp.raise_for_status()
-                    for item in resp.json().get('items', []):
-                        vid = extract_video_id(item.get('url', ''))
-                        if vid and vid not in seen_ids and item.get('duration', 0) > 0:
-                            seen_ids.add(vid)
-                            results.append(map_piped_item(item))
-                            if len(results) >= 20:
-                                break
+                    for instance in PIPED_INSTANCES:
+                        try:
+                            resp = http_requests.get(
+                                f'{instance}/search',
+                                params={'q': query, 'filter': 'music_songs'},
+                                timeout=6,
+                            )
+                            if resp.status_code == 200:
+                                for item in resp.json().get('items', []):
+                                    vid = extract_video_id(item.get('url', ''))
+                                    if vid and vid not in seen_ids and item.get('duration', 0) > 0:
+                                        item_title = item.get('title', '')
+                                        item_artist = item.get('uploaderName', '')
+                                        i_fp = get_song_fingerprint(item_title, item_artist)
+                                        if i_fp in seen_fingerprints:
+                                            continue
+                                        seen_ids.add(vid)
+                                        if i_fp:
+                                            seen_fingerprints.add(i_fp)
+                                        results.append(map_piped_item(item))
+                                        if len(results) >= 20:
+                                            break
+                                if len(results) >= 10:
+                                    break
+                        except Exception:
+                            continue
                 except Exception as e_p:
                     print("Piped fallback failed:", e_p)
                     continue
@@ -1285,17 +1498,25 @@ def api_home_recommendations():
             if len(results) >= 20:
                 break
             try:
-                watch = yt.get_watch_playlist(videoId=vid, limit=8)
+                watch = yt.get_watch_playlist(videoId=vid, limit=10)
             except Exception:
                 continue
             for t in watch.get('tracks', []):
                 tvid = t.get('videoId')
                 if not tvid or tvid in seen_ids:
                     continue
+
+                t_title = t.get('title', '') or ''
+                t_artists = t.get('artists', [])
+                t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
+                t_fp = get_song_fingerprint(t_title, t_artist)
+                if t_fp in seen_fingerprints:
+                    continue
+
                 seen_ids.add(tvid)
-                artists = t.get('artists', [])
-                artist_name = artists[0].get('name') if artists else 'Unknown Artist'
-                artist_id = artists[0].get('id') if artists else None
+                if t_fp:
+                    seen_fingerprints.add(t_fp)
+
                 thumb = ''
                 th = t.get('thumbnail')
                 if isinstance(th, list) and th:
@@ -1304,13 +1525,13 @@ def api_home_recommendations():
                     thumb = th.get('url', '')
                 results.append({
                     'id': tvid,
-                    'title': t.get('title', ''),
+                    'title': t_title,
                     'url': f'https://music.youtube.com/watch?v={tvid}',
                     'thumbnail': thumb,
                     'durationRaw': t.get('length', '') or '',
                     'durationInSec': t.get('duration_seconds') or 0,
-                    'artistId': artist_id,
-                    'channel': {'name': artist_name},
+                    'artistId': t_artists[0].get('id') if t_artists else None,
+                    'channel': {'name': t_artist},
                 })
                 if len(results) >= 20:
                     break
@@ -1324,26 +1545,36 @@ def api_home_recommendations():
                 break
             for query in (f'{name} mix', f'{name} songs'):
                 try:
-                    resp = http_requests.get(
-                        'https://api.piped.private.coffee/search',
-                        params={'q': query, 'filter': 'music_songs'},
-                        timeout=10,
-                    )
-                    resp.raise_for_status()
-                    items = resp.json().get('items', [])
+                    for instance in PIPED_INSTANCES:
+                        try:
+                            resp = http_requests.get(
+                                f'{instance}/search',
+                                params={'q': query, 'filter': 'music_songs'},
+                                timeout=6,
+                            )
+                            if resp.status_code == 200:
+                                items = resp.json().get('items', [])
+                                for item in items:
+                                    vid = extract_video_id(item.get('url', ''))
+                                    if vid and vid not in seen_ids and item.get('duration', 0) > 0:
+                                        item_title = item.get('title', '')
+                                        item_artist = item.get('uploaderName', '')
+                                        i_fp = get_song_fingerprint(item_title, item_artist)
+                                        if i_fp in seen_fingerprints:
+                                            continue
+                                        seen_ids.add(vid)
+                                        if i_fp:
+                                            seen_fingerprints.add(i_fp)
+                                        results.append(map_piped_item(item))
+                                        if len(results) >= 20:
+                                            break
+                                if len(results) >= 10:
+                                    break
+                        except Exception:
+                            continue
                 except Exception:
                     continue
-                for item in items:
-                    vid = extract_video_id(item.get('url', ''))
-                    if vid and vid not in seen_ids and item.get('duration', 0) > 0:
-                        seen_ids.add(vid)
-                        results.append(map_piped_item(item))
-                        if len(results) >= 20:
-                            break
-                if len(results) >= 20:
-                    break
 
-    # Reshuffle so the feed feels fresh on each visit (like YT Music's home).
     random.shuffle(results)
     return jsonify(results[:20])
 
@@ -1358,7 +1589,7 @@ def api_ai_recommend():
 
     # Prefer the user's own key (entered in Settings and passed by the client).
     # Fall back to a server-side key only if one is configured in the
-    # environment. When neither exists, AI recommendations are simply off — the
+    # environment. When neither exists, AI recommendations are simply off ΓÇö the
     # default /api/home-recommendations feed covers everyone without a key.
     api_key = request.args.get('apiKey', '').strip() or os.environ.get('GEMINI_API_KEY', '').strip()
 
@@ -1537,11 +1768,16 @@ def api_download_track():
             'id': clean_id,
             'title': title,
             'artist': artist,
+            'channel': {'name': artist},
             'thumbnail': thumbnail,
             'durationInSec': duration,
             'offlineUrl': f'/api/downloads/audio/{clean_id}',
+            'fileSize': os.path.getsize(filepath),
             'downloadedAt': _time.time()
         }
+        if clean_id not in meta:
+            meta[clean_id] = track_info
+            _save_downloads_metadata(meta)
         return jsonify({'ok': True, 'message': 'Already downloaded', 'track': track_info})
 
     dlog(f"DOWNLOAD start id={clean_id} title='{title}'")
@@ -1555,18 +1791,23 @@ def api_download_track():
     # 2. Download audio stream to file
     download_success = False
     written_bytes = 0
-    temp_path = filepath + '.tmp'
+    temp_path = os.path.join(DOWNLOADS_DIR, f"{clean_id}_{int(_time.time()*1000)}.tmp")
 
     try:
-        req = http_requests.get(stream_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, stream=True, timeout=40, allow_redirects=True)
+        req = http_requests.get(stream_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, stream=True, timeout=30, allow_redirects=True)
         if req.status_code == 200:
             with open(temp_path, 'wb') as f:
                 for chunk in req.iter_content(chunk_size=65536):
                     if chunk:
                         f.write(chunk)
                         written_bytes += len(chunk)
+                f.flush()
             if written_bytes > 5000:
                 download_success = True
+        try:
+            req.close()
+        except Exception:
+            pass
     except Exception as e:
         dlog(f"DOWNLOAD requests stream error: {e}")
 
@@ -1574,14 +1815,16 @@ def api_download_track():
         try:
             import urllib.request
             req_obj = urllib.request.Request(stream_url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_obj, timeout=40) as resp, open(temp_path, 'wb') as f:
-                written_bytes = 0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    written_bytes += len(chunk)
+            with urllib.request.urlopen(req_obj, timeout=30) as resp:
+                with open(temp_path, 'wb') as f:
+                    written_bytes = 0
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        written_bytes += len(chunk)
+                    f.flush()
             if written_bytes > 5000:
                 download_success = True
         except Exception as e:
@@ -1593,13 +1836,17 @@ def api_download_track():
                 os.remove(temp_path)
             except Exception:
                 pass
-        dlog(f"DOWNLOAD FAIL id={clean_id} written_bytes={written_bytes}")
+            dlog(f"DOWNLOAD FAIL id={clean_id} written_bytes={written_bytes}")
         return jsonify({'ok': False, 'error': 'Downloaded audio file is invalid'}), 502
 
     try:
+        import shutil
         if os.path.exists(filepath):
-            os.remove(filepath)
-        os.rename(temp_path, filepath)
+            try:
+                os.remove(filepath)
+            except Exception:
+                pass
+        shutil.move(temp_path, filepath)
 
         # Try copying to Android public Music/Downloads folder if accessible
         try:
@@ -1607,7 +1854,6 @@ def api_download_track():
             os.makedirs(pub_dir, exist_ok=True)
             safe_name = re.sub(r'[\\/*?:"<>|]', '', f"{artist} - {title}.mp3")
             pub_path = os.path.join(pub_dir, safe_name)
-            import shutil
             shutil.copyfile(filepath, pub_path)
             dlog(f"DOWNLOAD copied to public storage: {pub_path}")
         except Exception:

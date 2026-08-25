@@ -7,6 +7,44 @@ function preloadImage(url) {
     _artCache.set(url, img);
 }
 
+function normalizeSongTitle(title) {
+    if (!title) return '';
+    let t = title.toLowerCase();
+    const patterns = [
+        /\((?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb)\)/gi,
+        /\[(?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb)\]/gi,
+        /\((?:sped\s*up|speed\s*up|speedup|nightcore|daycore)\)/gi,
+        /\[(?:sped\s*up|speed\s*up|speedup|nightcore|daycore)\]/gi,
+        /\((?:remix|mix|edit|vip|flip|bootleg|dub)\)/gi,
+        /\[(?:remix|mix|edit|vip|flip|bootleg|dub)\]/gi,
+        /\((?:acoustic|live|instrumental|karaoke|unplugged|orchestral)\)/gi,
+        /\[(?:acoustic|live|instrumental|karaoke|unplugged|orchestral)\]/gi,
+        /\((?:official\s*(?:video|audio|music\s*video|lyric\s*video|visualizer|hd|4k)|video|audio|lyrics?)\)/gi,
+        /\[(?:official\s*(?:video|audio|music\s*video|lyric\s*video|visualizer|hd|4k)|video|audio|lyrics?)\]/gi,
+        /\((?:8d\s*audio|8d|3d\s*audio|3d|bass\s*boosted|bassboosted)\)/gi,
+        /\[(?:8d\s*audio|8d|3d\s*audio|3d|bass\s*boosted|bassboosted)\]/gi,
+        /\((?:feat\.?|ft\.?)[^)]*\)/gi,
+        /\[(?:feat\.?|ft\.?)[^\]]*\]/gi,
+        /\b(?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb|sped\s*up|speed\s*up|speedup|nightcore|official\s*audio|official\s*music\s*video|official\s*video|full\s*song|8d\s*audio|8d|bass\s*boosted)\b/gi,
+        /-\s*(?:slowed|sped\s*up|remix|edit|live|acoustic|instrumental|official\s*audio|8d).*$/gi,
+        /\|\s*.*$/gi
+    ];
+    for (const p of patterns) {
+        t = t.replace(p, ' ');
+    }
+    t = t.replace(/[^\w\s]/g, '');
+    return t.replace(/\s+/g, ' ').trim();
+}
+
+function getSongFingerprint(title, artist) {
+    let normTitle = normalizeSongTitle(title);
+    const normArtist = ((artist || '')).toLowerCase().replace(/[^\w\s]/g, '').trim();
+    if (normArtist && normTitle.includes(normArtist)) {
+        normTitle = normTitle.replace(normArtist, '').trim();
+    }
+    return normArtist ? `${normArtist}::${normTitle}` : normTitle;
+}
+
 // Repeat Icons
 const REPEAT_ICONS = {
     none: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 014-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 01-4 4H3"/></svg>`,
@@ -27,13 +65,25 @@ const Player = {
     _prefetchingRadio: false,   // prevents duplicate auto-radio pre-fetches
     _autoRadioSeedId: null,     // track Store.nextAutoTrack was pre-fetched for
     _playedRadioTrackIds: [],   // ring buffer preventing auto-radio loops
+    _playedSongFingerprints: [], // ring buffer preventing duplicate/slowed/sped-up variants
     _shuffleNextId: null,       // sticky shuffle pick (see _resolveNextTrack)
     _errorRetries: 0,           // consecutive stream retries for the same track
     _errorRetryTrackId: null,
 
-    _recordPlayedTrack(id) {
-        if (!id) return;
-        this._playedRadioTrackIds = [id, ...(this._playedRadioTrackIds || []).filter(x => x !== id)].slice(0, 60);
+    _recordPlayedTrack(trackOrId, optTitle, optArtist) {
+        if (!trackOrId) return;
+        const id = typeof trackOrId === 'string' ? trackOrId : trackOrId.id;
+        const title = (typeof trackOrId === 'object' && trackOrId.title) || optTitle || '';
+        const artist = (typeof trackOrId === 'object' && (trackOrId.channel?.name || trackOrId.artist)) || optArtist || '';
+        if (id) {
+            this._playedRadioTrackIds = [id, ...(this._playedRadioTrackIds || []).filter(x => x !== id)].slice(0, 60);
+        }
+        if (title) {
+            const fp = getSongFingerprint(title, artist);
+            if (fp) {
+                this._playedSongFingerprints = [fp, ...(this._playedSongFingerprints || []).filter(x => x !== fp)].slice(0, 60);
+            }
+        }
     },
 
     // Stream URL for a track, preferring the offline copy when we have one.
@@ -84,9 +134,9 @@ const Player = {
     // Returns { track } or null if nothing to play.
     //
     // Options:
-    //   honorRepeatOne — false for a manual skip, so pressing Next in Repeat
+    //   honorRepeatOne ΓÇö false for a manual skip, so pressing Next in Repeat
     //                    One moves on instead of replaying the same song.
-    //   commit         — true only for the caller that is actually about to
+    //   commit         ΓÇö true only for the caller that is actually about to
     //                    play. Everything else (carousel art, native "next
     //                    track" hint, the crossfade poll that runs 4x/second)
     //                    peeks, so resolving must not mutate the queue.
@@ -103,7 +153,7 @@ const Player = {
         const curId = Store.currentTrack.id;
         let upcoming = (Store.queue || []).filter(t => t && t.id && t.id !== curId);
 
-        // Queue exhausted but Repeat All is on — wrap around the context.
+        // Queue exhausted but Repeat All is on ΓÇö wrap around the context.
         if (upcoming.length === 0 && Store.repeat === 'all') {
             const wrap = this._contextWrapOrder(curId);
             if (wrap.length === 0) return null;
@@ -129,7 +179,7 @@ const Player = {
         return { track: upcoming[0] };
     },
 
-    // The playback context — the list Repeat All wraps around — with any
+    // The playback context ΓÇö the list Repeat All wraps around ΓÇö with any
     // duplicate or malformed entries dropped. Store.originalQueue is written
     // from several places, so every reader normalises through here.
     _contextTracks() {
@@ -207,7 +257,7 @@ const Player = {
     // This runs on every track change, every queue edit and every
     // shuffle/repeat toggle. Serialising a 500-track "Play All" context each
     // time meant ~150KB of JSON built on the UI thread, marshalled across the
-    // bridge and re-parsed into objects in Java — a frame hitch at exactly the
+    // bridge and re-parsed into objects in Java ΓÇö a frame hitch at exactly the
     // moment the UI is busiest. The context is byte-identical for a whole
     // listening session, so both payloads are compared against the last push
     // and the bridge call is skipped outright when nothing changed.
@@ -266,7 +316,7 @@ const Player = {
                 if (t && t.id && !seen.has(t.id)) { seen.add(t.id); dedup.push(t); }
             });
             const idx = dedup.findIndex(t => t.id === track.id);
-            // Playing track 5 of a playlist must continue with 6, 7, 8 — not
+            // Playing track 5 of a playlist must continue with 6, 7, 8 ΓÇö not
             // jump back to track 1.
             Store.queue = idx >= 0 ? dedup.slice(idx + 1) : dedup.filter(t => t.id !== track.id);
             Store.originalQueue = dedup;
@@ -290,7 +340,7 @@ const Player = {
         }
 
         // The track has nothing to do with the remembered context, so drop it.
-        // Otherwise Repeat All resurrects an unrelated old list — the classic
+        // Otherwise Repeat All resurrects an unrelated old list ΓÇö the classic
         // "my queue suddenly started playing my Liked Songs".
         Store.originalQueue = [track, ...Store.queue];
     },
@@ -307,7 +357,7 @@ const Player = {
 
         Store.currentTrack = track;
         Store.isPlaying = true;
-        this._recordPlayedTrack(track.id);
+        this._recordPlayedTrack(track);
         this._shuffleNextId = null;
         this._errorRetries = 0;
         this._errorRetryTrackId = track.id;
@@ -568,7 +618,7 @@ const Player = {
         }
         Store.nextAutoTrack = null;
 
-        // Queue is empty — manual skip next fetches and plays a similar song immediately
+        // Queue is empty ΓÇö manual skip next fetches and plays a similar song immediately
         if (Store.currentTrack && !this._fetchingRadio) {
             this._fetchRadioAndPlay();
         }
@@ -579,10 +629,24 @@ const Player = {
         this._fetchingRadio = true;
         
         const track = Store.currentTrack;
+        const playedIds = [
+            ...(Store.queue || []).map(t => t && t.id),
+            ...(Store.history || []).map(t => t && t.id),
+            ...(this._playedRadioTrackIds || [])
+        ].filter(Boolean);
+        if (track && track.id) playedIds.push(track.id);
+
+        const playedFPs = new Set(this._playedSongFingerprints || []);
+        if (track && track.title) {
+            const curFp = getSongFingerprint(track.title, track.channel?.name || track.artist);
+            if (curFp) playedFPs.add(curFp);
+        }
+
         const params = new URLSearchParams({
             id: track.id,
             title: track.title || '',
-            artist: track.channel?.name || '',
+            artist: track.channel?.name || track.artist || '',
+            excludeIds: playedIds.join(','),
         });
         
         fetchWithRetry(getApiUrl(`/api/radio?${params.toString()}`))
@@ -591,22 +655,19 @@ const Player = {
                 this._fetchingRadio = false;
                 if (!tracks || !tracks.length) return;
                 
-                // Filter out current track, queue, history, and recently played radio tracks
-                const existingIds = new Set([
-                    ...(Store.queue || []).map(t => t.id),
-                    ...(Store.history || []).map(t => t.id),
-                    ...(this._playedRadioTrackIds || [])
-                ]);
-                if (Store.currentTrack) existingIds.add(Store.currentTrack.id);
-                const newTracks = tracks.filter(t => t && t.id && !existingIds.has(t.id));
+                const existingIds = new Set(playedIds);
+                const newTracks = tracks.filter(t => {
+                    if (!t || !t.id || existingIds.has(t.id)) return false;
+                    const fp = getSongFingerprint(t.title, t.channel?.name || t.artist);
+                    if (fp && playedFPs.has(fp)) return false;
+                    return true;
+                });
 
                 if (newTracks.length > 0) {
                     this.playTrack(newTracks[0]);
                     return;
                 }
-                // Everything came back already-played. Fall back to anything
-                // that isn't the song currently playing — never `tracks[0]`,
-                // which is often the seed itself and just replays it.
+                // Fall back to anything that isn't currently playing and isn't the seed
                 const fallbackTrack = tracks.find(
                     t => t && t.id && t.id !== (Store.currentTrack && Store.currentTrack.id));
                 if (fallbackTrack) this.playTrack(fallbackTrack);
@@ -661,7 +722,7 @@ const Player = {
     },
 
     onEnded() {
-        // If we're in a crossfade, the old track ended naturally — just clean up
+        // If we're in a crossfade, the old track ended naturally ΓÇö just clean up
         if (this._isCrossfading) return;
 
         if (Store.repeat === 'one' && Store.currentTrack) {
@@ -818,10 +879,24 @@ const Player = {
             this._prefetchingRadio = true;
             this._autoRadioSeedId = track.id;
 
+            const playedIds = [
+                ...(Store.queue || []).map(t => t && t.id),
+                ...(Store.history || []).map(t => t && t.id),
+                ...(this._playedRadioTrackIds || [])
+            ].filter(Boolean);
+            if (track && track.id) playedIds.push(track.id);
+
+            const playedFPs = new Set(this._playedSongFingerprints || []);
+            if (track && track.title) {
+                const curFp = getSongFingerprint(track.title, track.channel?.name || track.artist);
+                if (curFp) playedFPs.add(curFp);
+            }
+
             const params = new URLSearchParams({
                 id: track.id,
                 title: track.title || '',
-                artist: track.channel?.name || '',
+                artist: track.channel?.name || track.artist || '',
+                excludeIds: playedIds.join(','),
             });
             fetchWithRetry(getApiUrl(`/api/radio?${params.toString()}`))
                 .then(r => r.json())
@@ -831,13 +906,13 @@ const Player = {
                     // The seed may have changed while the request was in flight.
                     if (!Store.currentTrack || Store.currentTrack.id !== track.id) return;
 
-                    const playedSet = new Set([
-                        ...(Store.history || []).map(t => t.id),
-                        ...(this._playedRadioTrackIds || [])
-                    ]);
-                    playedSet.add(Store.currentTrack.id);
-
-                    const filteredRadio = tracks.filter(t => t && t.id && !playedSet.has(t.id));
+                    const playedSet = new Set(playedIds);
+                    const filteredRadio = tracks.filter(t => {
+                        if (!t || !t.id || playedSet.has(t.id)) return false;
+                        const fp = getSongFingerprint(t.title, t.channel?.name || t.artist);
+                        if (fp && playedFPs.has(fp)) return false;
+                        return true;
+                    });
                     const firstNew = filteredRadio.length > 0
                         ? filteredRadio[0]
                         : tracks.find(t => t && t.id && t.id !== Store.currentTrack.id);
@@ -902,7 +977,7 @@ const Player = {
         } catch (e) {}
     },
 
-    // Native advanced on its own (screen off / JS throttled) — mirror it in JS.
+    // Native advanced on its own (screen off / JS throttled) ΓÇö mirror it in JS.
     // `info` carries the track native actually started, so a song JS has never
     // seen (native's own radio pick) can still be adopted. Without it JS kept
     // the previous track as "current" and the UI, queue and notification all
@@ -925,14 +1000,14 @@ const Player = {
         Store.currentTrack = track;
         Store.isPlaying = true;
         // Native drives playback through this path, so the Repeat All wrap has
-        // to be committed here too — peeking alone left Store.queue empty and
+        // to be committed here too ΓÇö peeking alone left Store.queue empty and
         // the list never progressed past its first two tracks.
         if (Store.queue.length === 0 && Store.repeat === 'all') {
             this._commitContextWrap(track.id);
         }
         // Without this the radio ring buffer never learned about tracks native
         // played, so it happily served them again a few songs later.
-        this._recordPlayedTrack(track.id);
+        this._recordPlayedTrack(track);
         this._shuffleNextId = null;
         Store.addToRecent(track);
         Store.emit('queueChanged');
@@ -1019,7 +1094,7 @@ const Player = {
             current = window.AndroidMediaSession.getCurrentPosition() / 1000;
             duration = window.AndroidMediaSession.getDuration() / 1000;
             // Transport controls can pause or resume while this timer is
-            // throttled, so trust the player over our own last-known flag —
+            // throttled, so trust the player over our own last-known flag ΓÇö
             // otherwise the first tick after waking pushed a stale state and
             // the notification flipped back to the wrong icon.
             if (typeof window.AndroidMediaSession.isPlayingNative === 'function') {
@@ -1096,7 +1171,7 @@ const Player = {
                     if (this._crossfadeTrackId !== next.track.id) {
                         this._playTrackCrossfade(next.track);
                     }
-                    // A queued track exists — never fall through to radio.
+                    // A queued track exists ΓÇö never fall through to radio.
                     return;
                 }
 
@@ -1115,10 +1190,23 @@ const Player = {
                 if (Store.autoplayEnabled && !this._fetchingRadio) {
                     this._fetchingRadio = true;
                     const track = Store.currentTrack;
+                    const playedIds = [
+                        ...(Store.queue || []).map(t => t && t.id),
+                        ...(this._playedRadioTrackIds || []),
+                        Store.currentTrack.id
+                    ].filter(Boolean);
+
+                    const playedFPs = new Set(this._playedSongFingerprints || []);
+                    if (track && track.title) {
+                        const curFp = getSongFingerprint(track.title, track.channel?.name || track.artist);
+                        if (curFp) playedFPs.add(curFp);
+                    }
+
                     const params = new URLSearchParams({
                         id: track.id,
                         title: track.title || '',
-                        artist: track.channel?.name || '',
+                        artist: track.channel?.name || track.artist || '',
+                        excludeIds: playedIds.join(','),
                     });
                     fetchWithRetry(getApiUrl(`/api/radio?${params.toString()}`))
                         .then(r => r.json())
@@ -1126,15 +1214,13 @@ const Player = {
                             this._fetchingRadio = false;
                             if (!tracks || !tracks.length) return;
                             if (!Store.currentTrack || Store.currentTrack.id !== track.id) return;
-                            const existingIds = new Set([
-                                ...(Store.queue || []).map(t => t && t.id),
-                                ...(this._playedRadioTrackIds || []),
-                                Store.currentTrack.id
-                            ]);
-                            // `newTracks[0]` could be undefined here, which used
-                            // to throw on `.id` and abort the transition.
-                            const firstNew = tracks.find(t => t && t.id && !existingIds.has(t.id))
-                                || tracks.find(t => t && t.id && t.id !== Store.currentTrack.id);
+                            const existingIds = new Set(playedIds);
+                            const firstNew = tracks.find(t => {
+                                if (!t || !t.id || existingIds.has(t.id)) return false;
+                                const fp = getSongFingerprint(t.title, t.channel?.name || t.artist);
+                                if (fp && playedFPs.has(fp)) return false;
+                                return true;
+                            }) || tracks.find(t => t && t.id && t.id !== Store.currentTrack.id);
                             if (firstNew && this._crossfadeTrackId !== firstNew.id) {
                                 this._playTrackCrossfade(firstNew);
                             }
