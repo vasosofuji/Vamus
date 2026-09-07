@@ -108,9 +108,14 @@ app/src/main/python/.env.*
 app/src/main/py/.env
 app/src/main/py/.env.*
 
-# Keystore files and credentials
+# Keystore files and credentials.
+# Losing keystore/ or keystore.properties means no future build can ever
+# update an installed Vamus - Android refuses an update signed with a
+# different key. Back them up offline; they must never be committed.
 *.jks
 *.keystore
+keystore/
+keystore.properties
 google-services.json
 
 # Python cache files
@@ -120,6 +125,14 @@ __pycache__/
 *.pyd
 .pytest_cache/
 
+# Editor / agent local state (machine-specific, not shared config)
+.claude/settings.local.json
+.idea/
+*.iml
+
+# Scratch space for one-off local scripts
+scratch/
+
 # Local build and instruction files
 .gradle_build/
 .gradle_home/
@@ -128,11 +141,3 @@ UPDATEINSTRUCTIONS.txt
 vamus_user_data.json
 app/src/main/python/downloads/
 app/src/main/py/downloads/
-
-# Release signing material.
-# Losing these means no future build can ever update an installed Vamus:
-# Android refuses an update signed with a different key. Back them up offline.
-keystore/
-keystore.properties
-*.keystore
-*.jks

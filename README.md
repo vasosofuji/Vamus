@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="app/src/main/res/mipmap-xxhdpi/ic_launcher.png" width="96" alt="Vamus Logo" /><br><br>
-  <a href="https://github.com/vasosofuji/vamus-apk/raw/main/vamus-latest.apk">
+  <a href="https://github.com/vasosofuji/vamus-apk/releases/latest">
     <img src="https://img.shields.io/badge/📥_Download_Latest_APK-v1.0.0-1DB954?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK" />
   </a>
 </p>
@@ -111,8 +111,15 @@ For a quick development build, use `./gradlew :app:assembleDebug` instead.
 > `C:/Users/matej/.vamus_build/app/outputs/apk/release/app-release.apk`. Change that
 > line if you build on a different machine.
 
-The released build is also committed to the repo root as `vamus-latest.apk`
-(mirrored at `dist/vamus.apk`), which is what the download badge above points at.
+Built APKs are **not** committed to this repository — they are published as
+[GitHub Release](https://github.com/vasosofuji/vamus-apk/releases) assets, which
+is what the download badge above points at. `*.apk` is gitignored so a build
+output cannot be committed by accident.
+
+> [!NOTE]
+> Releases up to 1.0.29 shipped the APK inside the repo, which grew it to 300 MB
+> and made every clone slow. Those binaries have been purged from history; the
+> source history itself is intact.
 
 ### 🔑 Release Signing — read this before your next release
 
@@ -136,12 +143,30 @@ cannot update a real installation.
 1. Make your changes.
 2. Bump **both** `versionCode` and `versionName` in `app/build.gradle`.
    `versionCode` is what the in-app updater compares, so it must always increase.
-3. `./gradlew :app:assembleRelease`
-4. Copy the APK to `vamus-latest.apk` (and `dist/vamus.apk`).
-5. Update `update.json` at the repo root — `versionCode`, `versionName`,
-   `sizeBytes`, and `releaseNotes` (shown verbatim in the update sheet).
-6. Push. Installed apps pick the update up within a day, or immediately via
-   **Settings → About Vamus → Check for updates**.
+3. Build and check the signature:
+   ```bash
+   ./gradlew :app:assembleRelease
+   apksigner verify --print-certs <output>/app-release.apk
+   ```
+   The certificate DN must read `CN=Vamus, OU=Vamus, O=Vamus, …`.
+4. Create the GitHub Release and attach the APK, named `vamus-<version>.apk`:
+   ```bash
+   gh release create v1.0.1 <output>/app-release.apk#vamus-1.0.1.apk \
+     --title "Vamus 1.0.1" --notes "…"
+   ```
+   (Or use the web UI: **Releases → Draft a new release**.)
+5. Update `update.json` at the repo root:
+   - `versionCode` / `versionName` — match `app/build.gradle`
+   - `apkUrl` — the asset URL from step 4
+   - `sizeBytes` — the APK's real byte size, shown in the update sheet
+   - `releaseNotes` — displayed verbatim; use `\n` for line breaks
+6. Commit and push `update.json`. Installed apps pick the update up within a
+   day, or immediately via **Settings → About Vamus → Check for updates**.
+
+> [!IMPORTANT]
+> `update.json` is the switch that turns an update on. Publish the Release
+> **before** you push it — otherwise the app offers an update whose download
+> URL 404s.
 
 Set `"mandatory": true` in `update.json` to remove the "Later" button for a
 release users must not skip.
