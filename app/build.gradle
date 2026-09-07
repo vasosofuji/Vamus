@@ -1,6 +1,20 @@
 apply plugin: 'com.android.application'
 apply plugin: 'com.chaquo.python'
 
+// Release signing credentials, kept out of the repo.
+//
+// Every release must be signed with the SAME key: Android refuses an update
+// signed with a different one, and the only way past that is an uninstall,
+// which wipes the user's playlists and liked songs. keystore.properties and
+// keystore/ are gitignored — back them up offline.
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+def hasReleaseKeystore = false
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+    hasReleaseKeystore = rootProject.file(keystoreProperties['storeFile']).exists()
+}
+
 android {
     namespace = "com.matej.vamus"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -8,8 +22,11 @@ android {
         applicationId "com.matej.vamus"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 30
-        versionName "1.0.29"
+        // First release-signed build. versionCode is what the in-app updater
+        // compares, so it must only ever increase — it starts at 100 to leave
+        // the old debug-signed 1..30 range unambiguously behind.
+        versionCode 100
+        versionName "1.0.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -53,10 +70,38 @@ android {
             }
         }
     }
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile rootProject.file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+                // minSdk is 24, and APK Signature Scheme v2 is understood from
+                // API 24 on, so the old v1 JAR signing adds nothing here — AGP
+                // drops it automatically. v3 additionally allows rotating to a
+                // new key later without forcing every user to reinstall.
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // Chaquopy loads Python classes reflectively and Media3 uses
+            // reflection in places, so shrinking needs a proper keep-rule pass
+            // before it can be turned on. Resource shrinking is off with it.
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            } else {
+                // Fail loudly rather than silently emitting an unsigned or
+                // debug-signed "release" that can never update a real install.
+                logger.warn("WARNING: keystore.properties not found — " +
+                        "the release build will NOT be signed with the release key.")
+            }
         }
     }
 

@@ -89,7 +89,7 @@ const Router = {
             const id = path.split('/playlist/')[1];
             renderPlaylistPage(content, decodeURIComponent(id));
         } else {
-            content.innerHTML = '<div class="empty-state"><h3>Page not found</h3></div>';
+            content.innerHTML = '<div class="empty-state"><h3>Page not found</h3><p>That link doesn\'t lead anywhere in Vamus.</p><button class="action-btn" style="margin-top:1rem" onclick="navigate(\'/\')">Go to Home</button></div>';
         }
 
         const mainContent = document.querySelector('.main-content');

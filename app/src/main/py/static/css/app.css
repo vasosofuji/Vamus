@@ -1,5 +1,11 @@
-/* Use the Inter font */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+/* Inter is loaded via the <link> in index.html.
+ *
+ * It used to ALSO be pulled in with an @import here. A CSS @import is
+ * render-blocking and cannot start until app.css itself has been parsed, so
+ * on a cold start — or on a phone with no connection, which is a normal state
+ * for an offline-capable music app — first paint waited on a font request
+ * that was already in flight from the <link> anyway. The stack below carries
+ * real fallbacks so the UI is legible before (or without) Inter. */
 
 :root {
   --spotify-bg-main: #121212;
@@ -60,11 +66,18 @@ html, body { height: 100%; overflow: hidden; }
 
 
 body {
-  font-family: 'Inter', -apple-system, sans-serif;
+  /* Roboto is the Android system UI font and is metrically close enough to
+     Inter that the swap when Inter arrives is barely perceptible. */
+  font-family: 'Inter', 'Roboto', -apple-system, BlinkMacSystemFont,
+               'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
   background: var(--bg-color);
   color: var(--text-primary);
   -webkit-tap-highlight-color: transparent;
   -webkit-touch-callout: none;
+  /* Keeps text legible if the user has a large system font scale, without
+     letting it reflow the fixed player and nav chrome. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 h1,h2,h3,h4,h5,h6 { font-weight: 600; letter-spacing: -0.02em; }
@@ -2695,3 +2708,101 @@ body.mobile-player-open #bottom-nav {
 }
 
 
+
+/* =============================================
+   RELEASE POLISH
+   ============================================= */
+
+/* ---- Search results refresh state ----
+   When a search refines an existing list, the old results stay on screen
+   while the new ones load. Dimming them slightly signals "updating" without
+   the layout jump of swapping the list for a spinner, which is what made
+   fast typing look like the page was resetting itself. */
+.results-refreshing {
+  opacity: 0.55;
+  transition: opacity 0.18s ease;
+  pointer-events: none;
+}
+
+/* ---- Comfortable touch targets ----
+   Several controls were visually small enough to be awkward to hit. The
+   painted size is unchanged; only the touchable area grows, via a
+   pseudo-element so no layout shifts. */
+.search-page-clear-btn,
+.floating-search-clear-btn,
+.popup-search-clear-btn {
+  position: relative;
+}
+.search-page-clear-btn::after,
+.floating-search-clear-btn::after,
+.popup-search-clear-btn::after {
+  content: '';
+  position: absolute;
+  inset: -10px;
+}
+.search-page-clear-btn {
+  /* The old glyph button had no explicit box, so its hit area was roughly
+     the size of the character itself. */
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+
+/* Suggestions read as a list of choices rather than plain rows. */
+.suggestion-item {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+.suggestion-item:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* Chips are tab controls; give them a real pressed state and a visible
+   keyboard focus ring (the global reset strips focus outlines everywhere,
+   which leaves keyboard and switch-access users with no position indicator). */
+.chip {
+  min-height: 36px;
+  transition: background 0.18s ease, color 0.18s ease, transform 0.12s ease;
+}
+.chip:active { transform: scale(0.96); }
+
+:focus-visible {
+  outline: 2px solid var(--primary-color) !important;
+  outline-offset: 2px !important;
+}
+
+/* ---- Empty states ----
+   Every empty state now carries a second line explaining what to do next,
+   so the markup gets consistent spacing for it. */
+.empty-state p {
+  margin-top: 0.35rem;
+  font-size: 0.86rem;
+  color: var(--text-muted);
+}
+
+/* ---- Reduced motion ----
+   Animations are a deliberate part of this app's feel, so they stay on by
+   default. This only responds to a user who has explicitly asked their
+   device for less motion — which is usually a vestibular accessibility
+   need, not a preference. Transitions are shortened rather than removed, so
+   state changes are still legible. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.08ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* The spinner has to keep spinning or it reads as a frozen app. */
+  .spinner, .spinner-small {
+    animation-duration: 0.8s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
+/* ---- Update sheet progress bar ---- */
+#update-progress-bar {
+  border-radius: 3px;
+}

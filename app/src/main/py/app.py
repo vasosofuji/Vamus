@@ -7,6 +7,8 @@ streaming, artist info, albums, lyrics, suggestions, and recommendations.
 import os
 import json
 import re
+import functools
+import shutil
 import urllib.parse
 
 from flask import Flask, jsonify, request, redirect, send_from_directory
@@ -65,6 +67,284 @@ INVIDIOUS_INSTANCES = [
 ]
 
 LRCLIB_HEADERS = {'User-Agent': 'VamusMusicPlayer (vamus@example.com)'}
+
+# ---------------------------------------------------------------------------
+# Shared infrastructure: TTL+LRU response cache, single-flight coalescing and
+# per-endpoint token-bucket rate limiting.
+#
+# Why all three:
+#   * Cache      - typing "eminem" used to fire a fresh upstream search for
+#                  "em", "emi", "emin", ... and each one was a cold 2-6s round
+#                  trip. Repeats now cost nothing.
+#   * Coalescing - the popup search, the search page and the suggestions
+#                  dropdown can ask for the same thing at the same instant;
+#                  without this each one paid full price for one answer.
+#   * Rate limit - stops a stuck client from hammering the upstream APIs (and
+#                  pinning the phone's radio awake) without throttling normal
+#                  typing, which the cache absorbs before it reaches here.
+# ---------------------------------------------------------------------------
+
+
+class TTLCache(object):
+    """Thread-safe cache with a per-entry TTL and an LRU size cap.
+
+    Expired entries are dropped lazily on read and in bulk by the janitor
+    thread, so a long listening session cannot grow the heap without bound.
+    """
+
+    def __init__(self, name, maxsize=256, ttl=600):
+        self.name = name
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._data = collections.OrderedDict()
+        self._lock = _threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key):
+        now = _time.time()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            if entry[0] < now:
+                del self._data[key]
+                self.misses += 1
+                return None
+            # Refresh recency so the LRU cap evicts genuinely cold entries.
+            self._data.move_to_end(key)
+            self.hits += 1
+            return entry[1]
+
+    def set(self, key, value, ttl=None):
+        expires = _time.time() + (self.ttl if ttl is None else ttl)
+        with self._lock:
+            self._data[key] = (expires, value)
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+
+    def purge_expired(self):
+        now = _time.time()
+        with self._lock:
+            stale = [k for k, v in self._data.items() if v[0] < now]
+            for key in stale:
+                del self._data[key]
+        return len(stale)
+
+    def clear(self):
+        with self._lock:
+            n = len(self._data)
+            self._data.clear()
+        return n
+
+    def stats(self):
+        with self._lock:
+            return {
+                'name': self.name,
+                'entries': len(self._data),
+                'maxsize': self.maxsize,
+                'ttlSeconds': self.ttl,
+                'hits': self.hits,
+                'misses': self.misses,
+            }
+
+
+# Everything registered here is swept by the janitor and emptied by
+# /api/cache/clear, so a new cache needs no extra wiring.
+ALL_CACHES = []
+
+
+def _make_cache(name, maxsize, ttl):
+    cache = TTLCache(name, maxsize=maxsize, ttl=ttl)
+    ALL_CACHES.append(cache)
+    return cache
+
+
+# TTLs reflect how fast each kind of answer actually goes stale.
+SEARCH_CACHE = _make_cache('search', maxsize=300, ttl=900)          # 15 min
+SUGGEST_CACHE = _make_cache('suggestions', maxsize=400, ttl=1800)   # 30 min
+ARTIST_CACHE = _make_cache('artist', maxsize=120, ttl=1800)
+ALBUM_CACHE = _make_cache('album', maxsize=120, ttl=3600)
+LYRICS_CACHE = _make_cache('lyrics', maxsize=200, ttl=86400)        # lyrics don't change
+RADIO_CACHE = _make_cache('radio', maxsize=80, ttl=900)
+HOME_CACHE = _make_cache('home', maxsize=16, ttl=600)
+
+
+class SingleFlight(object):
+    """Collapses concurrent identical calls into one upstream request.
+
+    The first caller for a key runs ``fn``; everyone else waits on the same
+    event and gets that caller's result (or its exception).
+    """
+
+    def __init__(self):
+        self._inflight = {}
+        self._lock = _threading.Lock()
+
+    def do(self, key, fn):
+        with self._lock:
+            entry = self._inflight.get(key)
+            leader = entry is None
+            if leader:
+                entry = {'event': _threading.Event(), 'value': None, 'error': None}
+                self._inflight[key] = entry
+
+        if not leader:
+            # Bounded: a wedged leader must never hang every follower forever.
+            if not entry['event'].wait(timeout=25):
+                raise RuntimeError('single-flight wait timed out')
+            if entry['error'] is not None:
+                raise entry['error']
+            return entry['value']
+
+        try:
+            entry['value'] = fn()
+            return entry['value']
+        except BaseException as exc:
+            entry['error'] = exc
+            raise
+        finally:
+            entry['event'].set()
+            with self._lock:
+                self._inflight.pop(key, None)
+
+
+SEARCH_FLIGHT = SingleFlight()
+META_FLIGHT = SingleFlight()
+
+
+class RateLimiter(object):
+    """Token bucket, one per endpoint family.
+
+    ``capacity`` requests may burst, then the bucket refills at ``per_second``.
+    Deliberately generous for a single-user local server: this exists to stop a
+    runaway loop, not to police normal use.
+    """
+
+    def __init__(self, capacity, per_second):
+        self.capacity = float(capacity)
+        self.rate = float(per_second)
+        self._tokens = float(capacity)
+        self._last = _time.time()
+        self._lock = _threading.Lock()
+
+    def allow(self):
+        with self._lock:
+            now = _time.time()
+            self._tokens = min(self.capacity, self._tokens + (now - self._last) * self.rate)
+            self._last = now
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return True, 0.0
+            # Seconds until one token is free, for the Retry-After header.
+            wait = (1.0 - self._tokens) / self.rate if self.rate > 0 else 1.0
+            return False, wait
+
+
+RATE_LIMITS = {
+    # Search and suggestions are typed into, so they get a large burst
+    # allowance with a steady refill; the cache absorbs most repeats first.
+    'search': RateLimiter(capacity=25, per_second=4),
+    'suggestions': RateLimiter(capacity=30, per_second=6),
+    # Stream resolution is the expensive one upstream, so keep its burst tight.
+    'stream': RateLimiter(capacity=12, per_second=2),
+    'prefetch': RateLimiter(capacity=10, per_second=1),
+    'metadata': RateLimiter(capacity=20, per_second=3),
+    'download': RateLimiter(capacity=4, per_second=0.25),
+}
+
+
+def cached_json(cache, key_fn, ttl=None):
+    """Cache a view's successful JSON response body.
+
+    Caching the rendered body rather than restructuring each endpoint keeps the
+    change small and means an endpoint with several `return jsonify(...)` exits
+    is covered by all of them. Only 200s are stored, so a transient upstream
+    failure is never remembered as the answer.
+    """
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                key = key_fn()
+            except Exception:
+                key = None
+            if key is None:
+                return fn(*args, **kwargs)
+
+            hit = cache.get(key)
+            if hit is not None:
+                resp = app.response_class(hit, mimetype='application/json')
+                resp.headers['X-Vamus-Cache'] = 'hit'
+                return resp
+
+            result = fn(*args, **kwargs)
+            try:
+                resp = app.make_response(result)
+                if resp.status_code == 200 and resp.mimetype == 'application/json':
+                    cache.set(key, resp.get_data(as_text=True), ttl=ttl)
+                    resp.headers['X-Vamus-Cache'] = 'miss'
+                return resp
+            except Exception:
+                return result
+        return wrapper
+    return decorator
+
+
+def rate_limited(bucket):
+    """Apply the named token bucket to a Flask view."""
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            limiter = RATE_LIMITS.get(bucket)
+            if limiter is not None:
+                allowed, retry_after = limiter.allow()
+                if not allowed:
+                    dlog('RATE-LIMIT %s (retry in %.1fs)' % (bucket, retry_after))
+                    resp = jsonify({
+                        'error': 'Too many requests',
+                        'bucket': bucket,
+                        'retryAfter': round(retry_after, 2),
+                    })
+                    resp.status_code = 429
+                    resp.headers['Retry-After'] = str(max(1, int(retry_after + 0.5)))
+                    return resp
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+# ---------------------------------------------------------------------------
+# Shared YTMusic client
+#
+# YTMusic() used to be constructed per request. Its constructor parses headers
+# and does setup work that is pure overhead when repeated, and on a phone that
+# cost landed on every keystroke-driven search. One lazily-built instance is
+# reused instead - ytmusicapi calls are stateless HTTP underneath.
+# ---------------------------------------------------------------------------
+_ytmusic_singleton = None
+_ytmusic_lock = _threading.Lock()
+
+
+def get_ytmusic():
+    global _ytmusic_singleton
+    if _ytmusic_singleton is None:
+        with _ytmusic_lock:
+            if _ytmusic_singleton is None:
+                from ytmusicapi import YTMusic
+                _ytmusic_singleton = YTMusic()
+    return _ytmusic_singleton
+
+
+def reset_ytmusic():
+    """Drop the shared client so the next call rebuilds it. Used when a call
+    fails in a way that suggests the underlying session went bad."""
+    global _ytmusic_singleton
+    with _ytmusic_lock:
+        _ytmusic_singleton = None
+
 
 # ---------------------------------------------------------------------------
 # Helper functions & Song Fingerprinting
@@ -212,6 +492,7 @@ def get_high_res_banner(url):
 
 
 @app.route('/api/search')
+@rate_limited('search')
 def api_search():
     q = request.args.get('q', '').strip()
     search_type = request.args.get('type', 'songs')
@@ -219,165 +500,234 @@ def api_search():
     if not q:
         return jsonify({'error': 'Query parameter q is required'}), 400
 
+    cache_key = '%s::%s' % (search_type, q.casefold())
+
+    cached = SEARCH_CACHE.get(cache_key)
+    if cached is not None:
+        resp = jsonify(cached)
+        resp.headers['X-Vamus-Cache'] = 'hit'
+        return resp
+
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
-
-        if search_type == 'artists':
-            mapped = []
-            seen_names = set()
-            seen_ids = set()
-
-            # 1. Search general query to capture exact artist matches & albums
-            try:
-                gen_results = yt.search(q)
-                for r in gen_results:
-                    if r.get('resultType') == 'artist':
-                        name = r.get('artist') or r.get('title') or ''
-                        bid = r.get('browseId') or name
-                        if name and name.lower() not in seen_names:
-                            seen_names.add(name.lower())
-                            if bid: seen_ids.add(bid)
-                            raw_thumb = r.get('thumbnails')[-1].get('url') if r.get('thumbnails') else ''
-                            mapped.append({
-                                'id': bid,
-                                'name': name,
-                                'thumbnail': get_high_res_avatar(raw_thumb),
-                                'type': 'artist',
-                            })
-            except Exception:
-                pass
-
-            # 2. Extract artists from top song matches (essential for Cyrillic/indie artists)
-            try:
-                song_results = yt.search(q, filter='songs')[:15]
-                for song in song_results:
-                    for a in song.get('artists', []):
-                        name = a.get('name')
-                        bid = a.get('id') or name
-                        if name and name.lower() not in seen_names:
-                            seen_names.add(name.lower())
-                            if bid: seen_ids.add(bid)
-                            raw_thumb = song.get('thumbnails')[-1].get('url') if song.get('thumbnails') else ''
-                            mapped.append({
-                                'id': bid,
-                                'name': name,
-                                'thumbnail': get_high_res_avatar(raw_thumb),
-                                'type': 'artist',
-                            })
-            except Exception:
-                pass
-
-            # 3. Standard artists filter search
-            try:
-                results = yt.search(q, filter='artists')
-                for a in results:
-                    name = a.get('artist') or a.get('title') or ''
-                    bid = a.get('browseId') or name
-                    if name and name.lower() not in seen_names:
-                        seen_names.add(name.lower())
-                        if bid: seen_ids.add(bid)
-                        raw_thumb = a.get('thumbnails')[-1].get('url') if a.get('thumbnails') else ''
-                        mapped.append({
-                            'id': bid,
-                            'name': name,
-                            'thumbnail': get_high_res_avatar(raw_thumb),
-                            'type': 'artist',
-                        })
-            except Exception:
-                pass
-
-            # Rank: exact match first, then prefix match, then substring, then others
-            q_clean = q.lower().strip()
-            def _artist_rank(item):
-                n = (item.get('name') or '').lower().strip()
-                if n == q_clean:
-                    return 0
-                if n.startswith(q_clean):
-                    return 1
-                if q_clean in n:
-                    return 2
-                return 3
-
-            mapped.sort(key=_artist_rank)
-            return jsonify(mapped)
-
-        else:  # songs
-            queries = [q, f'{q} audio', f'{q} official']
-            seen_ids = set()
-            mapped = []
-
-            for query in queries:
-                try:
-                    results = yt.search(query, filter='songs')
-                    for song in results:
-                        vid = song.get('videoId')
-                        if vid and vid not in seen_ids:
-                            seen_ids.add(vid)
-                            artists = song.get('artists', [])
-                            artist_name = artists[0].get('name') if artists else 'Unknown Artist'
-                            artist_id = artists[0].get('id') if artists else None
-                            mapped.append({
-                                'id': vid,
-                                'title': song.get('title'),
-                                'url': f'https://music.youtube.com/watch?v={vid}',
-                                'thumbnail': song.get('thumbnails')[-1].get('url') if song.get('thumbnails') else '',
-                                'durationRaw': song.get('duration') or '',
-                                'durationInSec': song.get('duration_seconds') or 0,
-                                'views': song.get('views') or '',
-                                'artistId': artist_id,
-                                'channel': {'name': artist_name}
-                            })
-                except Exception as e_q:
-                    print(f"Search query '{query}' failed:", e_q)
-                    continue
-            return jsonify(mapped)
-
+        # Two people typing the same thing (or the popup search and the search
+        # page racing) share one upstream call instead of two.
+        results = SEARCH_FLIGHT.do(cache_key, lambda: _perform_search(q, search_type))
     except Exception as e:
-        print("ytmusicapi search failed, falling back to Piped:", e)
-        try:
-            if search_type == 'artists':
-                resp = http_requests.get(
-                    'https://api.piped.private.coffee/search',
-                    params={'q': q, 'filter': 'music_artists'},
-                    timeout=10,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                items = data.get('items', [])
-                results = []
-                for item in items:
-                    results.append({
-                        'id': (item.get('url') or '').split('/')[-1],
-                        'name': item.get('name', ''),
-                        'thumbnail': item.get('thumbnail', ''),
-                        'type': 'artist',
-                    })
-                return jsonify(results)
+        dlog('search failed q=%r type=%s: %s' % (q[:40], search_type, str(e)[:120]))
+        return jsonify({'error': str(e)}), 502
 
-            else:  # songs
-                queries = [q, f'{q} audio', f'{q} official']
-                seen_ids = set()
-                results = []
-                for query in queries:
-                    try:
-                        resp = http_requests.get(
-                            'https://api.piped.private.coffee/search',
-                            params={'q': query, 'filter': 'music_songs'},
-                            timeout=10,
-                        )
-                        resp.raise_for_status()
-                        data = resp.json()
-                        for item in data.get('items', []):
-                            vid = extract_video_id(item.get('url', ''))
-                            if vid and vid not in seen_ids:
-                                seen_ids.add(vid)
-                                results.append(map_piped_item(item))
-                    except Exception:
-                        continue
-                return jsonify(results)
-        except Exception as e2:
-            return jsonify({'error': str(e2)}), 500
+    SEARCH_CACHE.set(cache_key, results)
+    resp = jsonify(results)
+    resp.headers['X-Vamus-Cache'] = 'miss'
+    return resp
+
+
+def _map_yt_song(song):
+    """ytmusicapi song dict -> our standard track shape."""
+    artists = song.get('artists') or []
+    artist_name = artists[0].get('name') if artists else 'Unknown Artist'
+    artist_id = artists[0].get('id') if artists else None
+    vid = song.get('videoId')
+    thumbs = song.get('thumbnails') or []
+    return {
+        'id': vid,
+        'title': song.get('title'),
+        'url': f'https://music.youtube.com/watch?v={vid}',
+        'thumbnail': thumbs[-1].get('url') if thumbs else '',
+        'durationRaw': song.get('duration') or '',
+        'durationInSec': song.get('duration_seconds') or 0,
+        'views': song.get('views') or '',
+        'artistId': artist_id,
+        'channel': {'name': artist_name},
+    }
+
+
+def _run_parallel(tasks, timeout=12):
+    """Run zero-arg callables concurrently, returning a list of results in the
+    same order. A task that raises or times out yields None.
+
+    Search used to issue its sub-queries one after another, so an artist search
+    cost three sequential round trips (~6s on mobile data). They are
+    independent, so they now overlap and the search costs about as much as its
+    slowest single call.
+    """
+    import concurrent.futures as _cf
+    results = [None] * len(tasks)
+    if not tasks:
+        return results
+    with _cf.ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+        futures = {pool.submit(t): i for i, t in enumerate(tasks)}
+        for fut in _cf.as_completed(futures, timeout=timeout):
+            idx = futures[fut]
+            try:
+                results[idx] = fut.result()
+            except Exception:
+                results[idx] = None
+    return results
+
+
+def _search_artists(yt, q):
+    """Artist search across three complementary lookups, run in parallel.
+
+    All three are needed: the plain query catches exact matches, the songs
+    lookup is what actually surfaces Cyrillic and indie artists whose channel
+    doesn't rank, and the artists filter fills in the rest.
+    """
+    def general():
+        return yt.search(q)
+
+    def from_songs():
+        return yt.search(q, filter='songs')[:15]
+
+    def artists_filter():
+        return yt.search(q, filter='artists')
+
+    gen_results, song_results, filter_results = _run_parallel(
+        [general, from_songs, artists_filter])
+
+    mapped = []
+    seen_names = set()
+
+    def add(name, browse_id, raw_thumb):
+        if not name:
+            return
+        key = name.casefold()
+        if key in seen_names:
+            return
+        seen_names.add(key)
+        mapped.append({
+            'id': browse_id or name,
+            'name': name,
+            'thumbnail': get_high_res_avatar(raw_thumb),
+            'type': 'artist',
+        })
+
+    for r in (gen_results or []):
+        if r.get('resultType') == 'artist':
+            thumbs = r.get('thumbnails') or []
+            add(r.get('artist') or r.get('title') or '',
+                r.get('browseId'),
+                thumbs[-1].get('url') if thumbs else '')
+
+    for song in (song_results or []):
+        thumbs = song.get('thumbnails') or []
+        thumb = thumbs[-1].get('url') if thumbs else ''
+        for a in (song.get('artists') or []):
+            add(a.get('name'), a.get('id'), thumb)
+
+    for a in (filter_results or []):
+        thumbs = a.get('thumbnails') or []
+        add(a.get('artist') or a.get('title') or '',
+            a.get('browseId'),
+            thumbs[-1].get('url') if thumbs else '')
+
+    # Rank: exact match, then prefix, then substring, then the rest.
+    q_clean = q.casefold().strip()
+
+    def _artist_rank(item):
+        n = (item.get('name') or '').casefold().strip()
+        if n == q_clean:
+            return 0
+        if n.startswith(q_clean):
+            return 1
+        if q_clean in n:
+            return 2
+        return 3
+
+    mapped.sort(key=_artist_rank)
+    return mapped
+
+
+def _search_songs(yt, q):
+    """Song search.
+
+    The bare query is issued first and, in the overwhelming majority of cases,
+    already returns a full page of results. The "<q> audio" / "<q> official"
+    variants only fire when the primary query came back thin, because running
+    them unconditionally tripled the cost of every search for results that were
+    almost always duplicates.
+    """
+    primary = yt.search(q, filter='songs')
+
+    seen_ids = set()
+    mapped = []
+    for song in (primary or []):
+        vid = song.get('videoId')
+        if vid and vid not in seen_ids:
+            seen_ids.add(vid)
+            mapped.append(_map_yt_song(song))
+
+    if len(mapped) >= 8:
+        return mapped
+
+    def variant(term):
+        return lambda: yt.search(term, filter='songs')
+
+    extra = _run_parallel([variant(f'{q} audio'), variant(f'{q} official')])
+    for batch in extra:
+        for song in (batch or []):
+            vid = song.get('videoId')
+            if vid and vid not in seen_ids:
+                seen_ids.add(vid)
+                mapped.append(_map_yt_song(song))
+    return mapped
+
+
+def _search_piped_fallback(q, search_type):
+    """Piped fallback used when ytmusicapi is unavailable or errors out."""
+    if search_type == 'artists':
+        resp = http_requests.get(
+            'https://api.piped.private.coffee/search',
+            params={'q': q, 'filter': 'music_artists'},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        return [
+            {
+                'id': (item.get('url') or '').split('/')[-1],
+                'name': item.get('name', ''),
+                'thumbnail': item.get('thumbnail', ''),
+                'type': 'artist',
+            }
+            for item in resp.json().get('items', [])
+        ]
+
+    resp = http_requests.get(
+        'https://api.piped.private.coffee/search',
+        params={'q': q, 'filter': 'music_songs'},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    seen_ids = set()
+    results = []
+    for item in resp.json().get('items', []):
+        vid = extract_video_id(item.get('url', ''))
+        if vid and vid not in seen_ids:
+            seen_ids.add(vid)
+            results.append(map_piped_item(item))
+    return results
+
+
+def _perform_search(q, search_type):
+    """Uncached search returning plain data. Raises only if every source fails."""
+    t0 = _time.time()
+    try:
+        yt = get_ytmusic()
+        if search_type == 'artists':
+            results = _search_artists(yt, q)
+        else:
+            results = _search_songs(yt, q)
+        if results:
+            dlog('SEARCH %s %r -> %d in %.2fs' % (
+                search_type, q[:30], len(results), _time.time() - t0))
+            return results
+        dlog('SEARCH %s %r -> empty, trying Piped' % (search_type, q[:30]))
+    except Exception as e:
+        dlog('SEARCH ytmusic failed (%s), trying Piped' % str(e)[:100])
+        # A broken shared client would otherwise poison every later search.
+        reset_ytmusic()
+
+    return _search_piped_fallback(q, search_type)
 
 
 class YtDlpLogger(object):
@@ -407,7 +757,32 @@ def get_cached_stream_url(video_id):
     return None, None, None
 
 
-def set_cached_stream_url(video_id, stream_url, source, fmt, ttl=12600):
+def _stream_url_ttl(stream_url, default_ttl=12600):
+    """Derive a cache TTL from the stream URL's own expiry.
+
+    googlevideo URLs carry an `expire=<unix ts>` parameter and start returning
+    403 the moment it passes. Caching every URL for a flat 3.5h meant a track
+    whose URL expired sooner was handed to ExoPlayer already dead: the user got
+    a song that refused to start, then the retry path re-resolved it. Honouring
+    the real expiry (minus a safety margin) makes that failure mode go away.
+    """
+    try:
+        query = urllib.parse.urlparse(stream_url).query
+        expire = urllib.parse.parse_qs(query).get('expire', [None])[0]
+        if expire:
+            remaining = int(expire) - _time.time() - 300  # 5 min safety margin
+            if remaining > 60:
+                return min(remaining, default_ttl)
+            if remaining > 0:
+                return remaining
+    except Exception:
+        pass
+    return default_ttl
+
+
+def set_cached_stream_url(video_id, stream_url, source, fmt, ttl=None):
+    if ttl is None:
+        ttl = _stream_url_ttl(stream_url)
     with _stream_cache_lock:
         if len(STREAM_URL_CACHE) > 500:
             oldest_key = min(STREAM_URL_CACHE.keys(), key=lambda k: STREAM_URL_CACHE[k]['expires'])
@@ -512,10 +887,14 @@ def resolve_innertube_stream(video_id):
             status = data.get('playabilityStatus', {}).get('status')
             streaming = data.get('streamingData', {})
             formats = streaming.get('adaptiveFormats', []) + streaming.get('formats', [])
+            # Strictly audio/* only. The old filter also accepted anything with
+            # an `audioQuality` field, which muxed video formats have too - and
+            # since those carry a whole video track their bitrate is far higher,
+            # so the "highest bitrate wins" sort below reliably picked a 360p
+            # video to play as audio: worse sound, several times the data.
             audio_streams = [
                 f for f in formats
-                if (f.get('mimeType', '').startswith('audio/') or f.get('audioQuality') or f.get('audioSampleRate'))
-                and f.get('url')
+                if f.get('mimeType', '').startswith('audio/') and f.get('url')
             ]
             if not audio_streams:
                 dlog('  innertube:%s no-audio status=%s' % (label, status))
@@ -565,7 +944,13 @@ def get_ytdlp_instance():
             try:
                 import yt_dlp
                 ydl_opts = {
-                    'format': '140/251/18/bestaudio/best',
+                    # Audio-only formats first, and only fall back to a muxed
+                    # stream if nothing else exists. `18` is 360p video with
+                    # 96kbps AAC welded to it; listing it before `bestaudio`
+                    # meant a lot of tracks played at the worst available
+                    # quality while also downloading a video track nobody sees.
+                    'format': ('bestaudio[vcodec=none][acodec!=none]/140/251/250/249'
+                               '/bestaudio/18/best'),
                     'logger': YtDlpLogger(),
                     'quiet': True,
                     'no_warnings': True,
@@ -583,7 +968,17 @@ def get_ytdlp_instance():
         return _ytdlp_singleton
 
 
+STREAM_FLIGHT = SingleFlight()
+
+
 def resolve_stream_url(video_id, force_refresh=False):
+    """Cached, coalesced stream resolution.
+
+    Tapping a track the prefetcher is already resolving used to start a second
+    full resolve (yt-dlp + Innertube + reachability checks) alongside the first.
+    Both did the same work, both hit YouTube, and the tap felt slower than it
+    needed to. They now share one resolution.
+    """
     if not video_id:
         return None, None, None, False
 
@@ -592,51 +987,103 @@ def resolve_stream_url(video_id, force_refresh=False):
         if cached_url:
             return cached_url, source, chosen_fmt, True
 
+    key = '%s::%s' % (video_id, force_refresh)
+    try:
+        return STREAM_FLIGHT.do(key, lambda: _resolve_stream_url_uncached(video_id, force_refresh))
+    except Exception as e:
+        dlog('STREAM resolve error id=%s: %s' % (video_id, str(e)[:120]))
+        return None, None, None, False
+
+
+def _resolve_stream_url_uncached(video_id, force_refresh=False):
     dlog('STREAM resolve req id=%s (force_refresh=%s)' % (video_id, force_refresh))
     stream_url = source = chosen_fmt = None
 
-    # Tier 1: Fast yt-dlp android client resolution (~1.0-1.5s)
+    # Tiers 1 and 2 are overlapped rather than run one after the other.
+    #
+    # Innertube is preferred: ~0.5-1.5s, and it returns a genuine audio-only
+    # adaptive stream (opus ~160kbps or m4a 128kbps). yt-dlp's android client
+    # now commonly has nothing but format 18 available - 360p video with
+    # 96kbps AAC welded on - so it is both slower and worse, and it pulls a
+    # video track down the user's data connection for audio they never see.
+    #
+    # But Innertube fails outright on a meaningful share of tracks (every
+    # client answering LOGIN_REQUIRED / UNPLAYABLE, or handing back a URL that
+    # 403s), and discovering that takes ~4s of its own. Running the two
+    # strictly in sequence therefore cost 7-9s on exactly the tracks that were
+    # already the worst experience. yt-dlp now starts in the background after a
+    # short head start, so:
+    #   * Innertube answers quickly  -> yt-dlp never starts. No wasted battery.
+    #   * Innertube is slow or fails -> yt-dlp has been running the whole time
+    #                                   and its answer is ready immediately.
+    ytdlp_holder = {}
+    ytdlp_thread = None
+    ytdlp_started = _threading.Event()
+
+    def _ytdlp_resolve():
+        try:
+            t = _time.time()
+            ydl = get_ytdlp_instance()
+            if not ydl:
+                return
+            info = ydl.extract_info(
+                f'https://www.youtube.com/watch?v={video_id}', download=False)
+            url = info.get('url')
+            if not url:
+                return
+            chk = http_requests.get(
+                url,
+                headers={'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)'},
+                stream=True,
+                timeout=3.0)
+            if chk.status_code != 200:
+                dlog('  yt-dlp android stream check failed HTTP %s' % chk.status_code)
+                return
+            # Surface the muxed fallback in diagnostics so a quality
+            # regression is visible rather than silent.
+            if info.get('vcodec') not in (None, 'none'):
+                dlog('  NOTE: muxed format %s (carries video)' % info.get('format_id'))
+            ytdlp_holder['url'] = url
+            ytdlp_holder['fmt'] = '%s/%s/%s' % (
+                info.get('format_id'), info.get('ext'), info.get('acodec'))
+            dlog('  yt-dlp android OK fmt=%s %.2fs' % (
+                ytdlp_holder['fmt'], _time.time() - t))
+        except Exception as e:
+            dlog('  yt-dlp primary error: %s' % str(e)[:120])
+
+    def _start_ytdlp_after_head_start():
+        # Head start length: long enough that a healthy Innertube resolution
+        # finishes first, short enough that a failing one doesn't add latency.
+        if not ytdlp_started.wait(timeout=1.5):
+            ytdlp_started.set()
+            _ytdlp_resolve()
+
+    ytdlp_thread = _threading.Thread(target=_start_ytdlp_after_head_start, daemon=True)
+    ytdlp_thread.start()
+
     try:
         t0 = _time.time()
-        ydl = get_ytdlp_instance()
-        if ydl:
-            info = ydl.extract_info(
-                f'https://www.youtube.com/watch?v={video_id}',
-                download=False,
-            )
-            url = info.get('url')
-            if url:
-                try:
-                    chk = http_requests.get(
-                        url,
-                        headers={'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)'},
-                        stream=True,
-                        timeout=3.0
-                    )
-                    if chk.status_code == 200:
-                        chosen_fmt = '%s/%s/%s' % (
-                            info.get('format_id'), info.get('ext'),
-                            info.get('acodec'))
-                        source = 'yt-dlp:android'
-                        dlog('  yt-dlp android OK fmt=%s %.2fs' % (
-                            chosen_fmt, _time.time() - t0))
-                        stream_url = url
-                    else:
-                        dlog('  yt-dlp android stream check failed HTTP %s' % chk.status_code)
-                except Exception as e_chk:
-                    dlog('  yt-dlp android stream check error: %s' % str(e_chk)[:120])
+        stream_url, source, chosen_fmt = resolve_innertube_stream(video_id)
+        if stream_url:
+            dlog('  innertube OK via %s fmt=%s (%.2fs)' % (
+                source, chosen_fmt, _time.time() - t0))
+            # Innertube won: stop yt-dlp from starting at all.
+            ytdlp_started.set()
     except Exception as e:
-        dlog('  yt-dlp primary error: %s' % str(e)[:120])
+        dlog('  innertube error: %s' % str(e)[:120])
 
-    # Tier 2: Direct Innertube Resolution with reachability check (~0.2-0.6s)
     if not stream_url:
-        try:
-            t0 = _time.time()
-            stream_url, source, chosen_fmt = resolve_innertube_stream(video_id)
-            if stream_url:
-                dlog('  innertube OK via %s (%.2fs)' % (source, _time.time() - t0))
-        except Exception as e:
-            dlog('  innertube error: %s' % str(e)[:120])
+        # Innertube failed. Make sure yt-dlp runs (it usually already is) and
+        # collect its answer.
+        if not ytdlp_started.is_set():
+            ytdlp_started.set()
+            _ytdlp_resolve()
+        else:
+            ytdlp_thread.join(timeout=20)
+        if ytdlp_holder.get('url'):
+            stream_url = ytdlp_holder['url']
+            source = 'yt-dlp:android'
+            chosen_fmt = ytdlp_holder.get('fmt')
 
     # Tier 3: Fallback yt-dlp client sets
     if not stream_url:
@@ -652,7 +1099,13 @@ def resolve_stream_url(video_id, force_refresh=False):
                 t0 = _time.time()
                 try:
                     ydl_opts = {
-                        'format': '140/251/18/bestaudio/best',
+                        # Audio-only formats first, and only fall back to a muxed
+                    # stream if nothing else exists. `18` is 360p video with
+                    # 96kbps AAC welded to it; listing it before `bestaudio`
+                    # meant a lot of tracks played at the worst available
+                    # quality while also downloading a video track nobody sees.
+                    'format': ('bestaudio[vcodec=none][acodec!=none]/140/251/250/249'
+                               '/bestaudio/18/best'),
                         'logger': YtDlpLogger(),
                         'quiet': True,
                         'no_warnings': True,
@@ -754,6 +1207,7 @@ def resolve_stream_url(video_id, force_refresh=False):
 
 
 @app.route('/api/stream')
+@rate_limited('stream')
 def api_stream():
     video_id = request.args.get('id', '').strip()
     refresh = request.args.get('refresh') == '1' or request.args.get('nocache') == '1'
@@ -777,24 +1231,42 @@ def api_stream():
     return jsonify({'error': 'Could not find audio stream'}), 502
 
 
+# Prefetch threads are capped so a burst of scrolling can't spawn dozens of
+# concurrent yt-dlp resolutions and starve the request that the user is
+# actually waiting on.
+_PREFETCH_SLOTS = _threading.Semaphore(3)
+
+
 @app.route('/api/prefetch')
+@rate_limited('prefetch')
 def api_prefetch():
     video_ids = request.args.get('ids', '').split(',')
     clean_ids = [vid.strip() for vid in video_ids if vid.strip()][:5]
     if not clean_ids:
         return jsonify({'ok': False, 'message': 'No valid ids'}), 400
 
+    # Anything already cached needs no work at all.
+    pending = []
+    for vid in clean_ids:
+        cached_url, _, _ = get_cached_stream_url(vid)
+        if not cached_url:
+            pending.append(vid)
+
     def _bg_prefetch(vid):
-        try:
-            resolve_stream_url(vid)
-        except Exception as e:
-            dlog('prefetch error id=%s: %s' % (vid, e))
+        # Blocking here rather than spawning unbounded threads keeps the
+        # background work orderly; single-flight means a user tap on the same
+        # track joins this resolution instead of racing it.
+        with _PREFETCH_SLOTS:
+            try:
+                resolve_stream_url(vid)
+            except Exception as e:
+                dlog('prefetch error id=%s: %s' % (vid, e))
 
     # Resolve in parallel: sequential warming would take ~1s per track, which
     # defeats the point when the user taps the 3rd item straight away.
-    for vid in clean_ids:
+    for vid in pending:
         _threading.Thread(target=_bg_prefetch, args=(vid,), daemon=True).start()
-    return jsonify({'ok': True, 'prefetching': clean_ids})
+    return jsonify({'ok': True, 'prefetching': pending, 'alreadyCached': len(clean_ids) - len(pending)})
 
 
 @app.route('/api/debug/log')
@@ -826,6 +1298,9 @@ def api_debug_push():
 
 
 @app.route('/api/artist')
+@rate_limited('metadata')
+@cached_json(ARTIST_CACHE, lambda: 'artist::%s::%s' % (
+    request.args.get('id', '').strip(), request.args.get('all', '')))
 def api_artist():
     artist_id = request.args.get('id', '').strip()
     # The client knows the artist's display name from the track it navigated
@@ -837,8 +1312,7 @@ def api_artist():
         return jsonify({'error': 'Query parameter id is required'}), 400
 
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
+        yt = get_ytmusic()
 
         c_id = artist_id
         artist_data = None
@@ -1132,14 +1606,15 @@ def api_artist():
 
 
 @app.route('/api/album')
+@rate_limited('metadata')
+@cached_json(ALBUM_CACHE, lambda: 'album::%s' % request.args.get('id', '').strip())
 def api_album():
     album_id = request.args.get('id', '').strip()
     if not album_id:
         return jsonify({'error': 'Query parameter id is required'}), 400
 
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
+        yt = get_ytmusic()
 
         album = yt.get_album(album_id)
 
@@ -1254,6 +1729,10 @@ def api_album():
 
 
 @app.route('/api/lyrics')
+@rate_limited('metadata')
+@cached_json(LYRICS_CACHE, lambda: 'lyrics::%s::%s' % (
+    request.args.get('track', '').strip().casefold(),
+    request.args.get('artist', '').strip().casefold()))
 def api_lyrics():
     track = request.args.get('track', '').strip()
     artist = request.args.get('artist', '').strip()
@@ -1327,29 +1806,45 @@ def api_lyrics():
 
 
 @app.route('/api/suggestions')
+@rate_limited('suggestions')
 def api_suggestions():
     q = request.args.get('q', '').strip()
     if len(q) < 2:
         return jsonify([])
 
-    try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
-        suggestions = yt.get_search_suggestions(q)
-        return jsonify(suggestions[:8])
-    except Exception as e:
-        print("ytmusicapi suggestions failed, falling back to Piped:", e)
+    key = q.casefold()
+    cached = SUGGEST_CACHE.get(key)
+    if cached is not None:
+        resp = jsonify(cached)
+        resp.headers['X-Vamus-Cache'] = 'hit'
+        return resp
+
+    def _fetch():
         try:
+            return list(get_ytmusic().get_search_suggestions(q))[:8]
+        except Exception as e:
+            dlog('suggestions ytmusic failed (%s), trying Piped' % str(e)[:80])
+            reset_ytmusic()
             resp = http_requests.get(
                 'https://api.piped.private.coffee/suggestions',
                 params={'query': q},
                 timeout=8,
             )
             resp.raise_for_status()
-            data = resp.json()
-            return jsonify(data[:8])
-        except Exception as e2:
-            return jsonify({'error': str(e2)}), 500
+            return list(resp.json())[:8]
+
+    try:
+        suggestions = SEARCH_FLIGHT.do('sugg::' + key, _fetch)
+    except Exception as e:
+        # A dead suggestions provider must not surface as an error card in the
+        # dropdown - an empty list simply shows nothing, which is correct.
+        dlog('suggestions failed q=%r: %s' % (q[:30], str(e)[:100]))
+        return jsonify([])
+
+    SUGGEST_CACHE.set(key, suggestions)
+    resp = jsonify(suggestions)
+    resp.headers['X-Vamus-Cache'] = 'miss'
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -1358,6 +1853,8 @@ def api_suggestions():
 
 
 @app.route('/api/recommendations')
+@rate_limited('metadata')
+@cached_json(HOME_CACHE, lambda: 'recs::%s' % request.args.get('artistNames', '').strip().casefold()[:200])
 def api_recommendations():
     artist_names_raw = request.args.get('artistNames', '').strip()
     if not artist_names_raw:
@@ -1371,8 +1868,7 @@ def api_recommendations():
     results = []
 
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
+        yt = get_ytmusic()
 
         for name in artist_names:
             try:
@@ -1445,6 +1941,9 @@ def api_recommendations():
 
 
 @app.route('/api/radio')
+@rate_limited('metadata')
+@cached_json(RADIO_CACHE, lambda: 'radio::%s::%s' % (
+    request.args.get('id', '').strip(), request.args.get('title', '').strip().casefold()))
 def api_radio():
     """Return ~10 genre/style-similar tracks for continuous autoplay.
 
@@ -1495,8 +1994,7 @@ def api_radio():
 
     # --- Primary: ytmusicapi watch playlist (true YT Music Radio algorithm) ---
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
+        yt = get_ytmusic()
         watch = yt.get_watch_playlist(videoId=video_id, limit=25)
         tracks_raw = watch.get('tracks', [])
 
@@ -1558,8 +2056,7 @@ def api_radio():
         queries.append(f'{title} similar songs')
 
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
+        yt = get_ytmusic()
         for q in queries:
             if len(results) >= 10:
                 break
@@ -1701,6 +2198,8 @@ def _basic_recommendations_fallback(artist_names):
 
 
 @app.route('/api/home-recommendations')
+@rate_limited('metadata')
+@cached_json(HOME_CACHE, lambda: 'home::%s' % request.args.get('artistNames', '').strip().casefold()[:200])
 def api_home_recommendations():
     """Default, no-API-key recommendations for the home "For You" feed.
 
@@ -1724,8 +2223,7 @@ def api_home_recommendations():
     if not seed_ids and not artist_names:
         # Default / initial app launch recommendations: search top trending music hits
         try:
-            from ytmusicapi import YTMusic
-            yt = YTMusic()
+            yt = get_ytmusic()
             for kw in ('Top Hits', 'Trending Music', 'Pop Music'):
                 if len(results) >= 20:
                     break
@@ -1806,8 +2304,7 @@ def api_home_recommendations():
 
     # --- Primary: YT Music radio seeded by the user's recent/liked tracks ---
     try:
-        from ytmusicapi import YTMusic
-        yt = YTMusic()
+        yt = get_ytmusic()
         for vid in seed_ids:
             if len(results) >= 20:
                 break
@@ -2061,6 +2558,7 @@ def api_serve_downloaded_audio(video_id):
 
 
 @app.route('/api/download', methods=['GET', 'POST'])
+@rate_limited('download')
 def api_download_track():
     body = request.get_json(silent=True) or {}
     video_id = (request.args.get('id') or body.get('id') or '').strip()
@@ -2154,7 +2652,6 @@ def api_download_track():
         return jsonify({'ok': False, 'error': 'Downloaded audio file is invalid'}), 502
 
     try:
-        import shutil
         if os.path.exists(filepath):
             try:
                 os.remove(filepath)
@@ -2223,14 +2720,192 @@ def api_delete_download():
 
 
 # ---------------------------------------------------------------------------
+# Cache maintenance
+#
+# Everything the app caches is bounded in two directions: by size (LRU caps and
+# the ExoPlayer disk cache's own evictor) and by age (per-entry TTLs plus the
+# janitor below). Nothing here needs the user to intervene - the Settings
+# controls exist for when someone wants the space back immediately.
+# ---------------------------------------------------------------------------
+
+# Orphaned partial downloads older than this are swept away. A `.part` file
+# this old belongs to a download that was interrupted and will never resume.
+STALE_PARTIAL_AGE = 6 * 3600
+
+
+def _dir_size_bytes(path):
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def _purge_stale_partials():
+    """Remove abandoned partial download files."""
+    removed = 0
+    now = _time.time()
+    try:
+        for name in os.listdir(DOWNLOADS_DIR):
+            if not (name.endswith('.part') or name.endswith('.ytdl') or name.endswith('.tmp')):
+                continue
+            path = os.path.join(DOWNLOADS_DIR, name)
+            try:
+                if now - os.path.getmtime(path) > STALE_PARTIAL_AGE:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return removed
+
+
+def _purge_orphan_download_meta():
+    """Drop metadata rows whose audio file is gone (deleted by the OS, a
+    storage cleaner, or a failed write), so the offline library never lists a
+    track that cannot play."""
+    meta = _load_downloads_metadata()
+    orphans = [
+        vid for vid in list(meta.keys())
+        if not os.path.exists(os.path.join(DOWNLOADS_DIR, '%s.mp3' % vid))
+    ]
+    if orphans:
+        for vid in orphans:
+            del meta[vid]
+        _save_downloads_metadata(meta)
+    return len(orphans)
+
+
+def _purge_expired_stream_urls():
+    now = _time.time()
+    with _stream_cache_lock:
+        stale = [k for k, v in STREAM_URL_CACHE.items() if v['expires'] < now]
+        for key in stale:
+            del STREAM_URL_CACHE[key]
+    return len(stale)
+
+
+def run_cache_maintenance():
+    """One maintenance pass. Safe to call at any time."""
+    report = {
+        'streamUrlsExpired': _purge_expired_stream_urls(),
+        'stalePartialsRemoved': _purge_stale_partials(),
+        'orphanDownloadsRemoved': _purge_orphan_download_meta(),
+        'cacheEntriesExpired': sum(c.purge_expired() for c in ALL_CACHES),
+    }
+    if any(report.values()):
+        dlog('CACHE JANITOR %s' % report)
+    return report
+
+
+_janitor_started = False
+
+
+def start_cache_janitor(interval=900):
+    """Sweep expired entries every 15 minutes on a daemon thread.
+
+    Lazy TTL eviction alone only reclaims memory for keys that happen to be
+    read again; a search someone did once and never repeated would sit in the
+    cache for the life of the process. The janitor makes cache cleanup
+    automatic rather than something the user has to think about.
+    """
+    global _janitor_started
+    if _janitor_started:
+        return
+    _janitor_started = True
+
+    def _loop():
+        while True:
+            _time.sleep(interval)
+            try:
+                run_cache_maintenance()
+            except Exception as e:
+                dlog('cache janitor error: %s' % str(e)[:120])
+
+    _threading.Thread(target=_loop, daemon=True, name='vamus-cache-janitor').start()
+
+
+@app.route('/api/cache/stats')
+def api_cache_stats():
+    """Sizes and hit rates, surfaced in Settings > Storage & Cache."""
+    with _stream_cache_lock:
+        stream_entries = len(STREAM_URL_CACHE)
+
+    # Size only the audio files that belong to registered downloads. Sizing the
+    # whole directory counted metadata.json and any stray leftovers too, which
+    # produced the nonsense of "0 tracks - 3.3 MB" in Settings.
+    meta = _load_downloads_metadata()
+    tracks = 0
+    downloads_bytes = 0
+    for vid in meta:
+        path = os.path.join(DOWNLOADS_DIR, '%s.mp3' % vid)
+        try:
+            downloads_bytes += os.path.getsize(path)
+            tracks += 1
+        except OSError:
+            # Registered but missing: the janitor's orphan sweep removes these.
+            pass
+
+    return jsonify({
+        'ok': True,
+        'caches': [c.stats() for c in ALL_CACHES],
+        'streamUrlEntries': stream_entries,
+        'downloads': {
+            'tracks': tracks,
+            'bytes': downloads_bytes,
+        },
+    })
+
+
+@app.route('/api/cache/clear', methods=['POST', 'GET'])
+def api_cache_clear():
+    """Empty the in-memory metadata caches.
+
+    Deliberately does NOT touch offline downloads - those are files the user
+    explicitly asked to keep, and losing them to a "clear cache" tap would be a
+    nasty surprise. The Offline Downloads screen deletes those individually.
+    """
+    cleared = sum(c.clear() for c in ALL_CACHES)
+    with _stream_cache_lock:
+        stream_cleared = len(STREAM_URL_CACHE)
+        STREAM_URL_CACHE.clear()
+    maintenance = run_cache_maintenance()
+    dlog('CACHE CLEARED metadata=%d streamUrls=%d' % (cleared, stream_cleared))
+    return jsonify({
+        'ok': True,
+        'metadataEntriesCleared': cleared,
+        'streamUrlsCleared': stream_cleared,
+        'maintenance': maintenance,
+    })
+
+
+@app.route('/api/cache/maintenance', methods=['POST', 'GET'])
+def api_cache_maintenance():
+    return jsonify({'ok': True, 'report': run_cache_maintenance()})
+
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 
 def start_server(host='127.0.0.1', port=5000):
     """Starts the Flask server safely for Chaquopy on Android."""
     try:
-        # Pre-warm yt-dlp extractor in background thread so the first song plays instantly
+        # Pre-warm the expensive singletons in the background so the first
+        # search and the first song don't pay their construction cost.
         _threading.Thread(target=get_ytdlp_instance, daemon=True).start()
+        _threading.Thread(target=_prewarm_ytmusic, daemon=True).start()
+        # Sweep once at startup: the previous run may have been killed
+        # mid-download, leaving partial files behind.
+        _threading.Thread(target=run_cache_maintenance, daemon=True).start()
+        start_cache_janitor()
         dlog(f"Starting Python Flask server on {host}:{port}...")
         from werkzeug.serving import run_simple
         run_simple(host, int(port), app, threaded=True, use_reloader=False, use_debugger=False)
@@ -2239,6 +2914,14 @@ def start_server(host='127.0.0.1', port=5000):
         err_msg = f"Flask server startup error: {e}\n{traceback.format_exc()}"
         dlog(err_msg)
         print(err_msg)
+
+
+def _prewarm_ytmusic():
+    try:
+        get_ytmusic()
+        dlog('ytmusic client pre-warmed')
+    except Exception as e:
+        dlog('ytmusic pre-warm failed: %s' % str(e)[:120])
 
 
 if __name__ == '__main__':

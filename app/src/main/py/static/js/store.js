@@ -22,27 +22,228 @@ function getApiUrl(path) {
     return path;
 }
 
-async function fetchWithRetry(url, options = {}, retries = 5, delayMs = 600) {
+// Retry wrapper for the local Flask API.
+//
+// Three rules matter here:
+//   * An aborted request must NOT be retried. Search inputs abort the previous
+//     request on every keystroke; the old code treated that abort as a failure
+//     and fired four more requests, so cancelling a search actually generated
+//     more traffic than letting it run, and delayed the real answer by ~2.4s.
+//   * A 429 must be honoured, not hammered. The backend now rate-limits, and
+//     retrying immediately would just burn the bucket further; we wait for the
+//     Retry-After it hands back.
+//   * Backoff is exponential with jitter, so a cold start where every request
+//     fails at once doesn't produce a synchronised retry stampede.
+async function fetchWithRetry(url, options = {}, retries = 4, delayMs = 400) {
+    const signal = options.signal;
+    let lastResponse = null;
+
     for (let attempt = 0; attempt < retries; attempt++) {
+        if (signal && signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+        }
         try {
             const response = await fetch(url, options);
             if (response.ok || response.status === 404 || response.status === 400) {
                 return response;
             }
-            if (attempt < retries - 1) {
-                await new Promise(res => setTimeout(res, delayMs));
-            } else {
-                return response;
+            lastResponse = response;
+
+            let wait = delayMs * Math.pow(2, attempt);
+            if (response.status === 429) {
+                const retryAfter = parseFloat(response.headers.get('Retry-After') || '0');
+                if (retryAfter > 0) wait = Math.min(retryAfter * 1000, 5000);
             }
+            if (attempt >= retries - 1) return response;
+            await new Promise(res => setTimeout(res, wait + Math.random() * 200));
         } catch (err) {
-            if (attempt < retries - 1) {
-                await new Promise(res => setTimeout(res, delayMs));
-            } else {
+            // Caller cancelled deliberately — that is not an error to retry.
+            if (err && (err.name === 'AbortError' || (signal && signal.aborted))) {
                 throw err;
             }
+            if (attempt >= retries - 1) throw err;
+            await new Promise(res => setTimeout(res, delayMs * Math.pow(2, attempt) + Math.random() * 200));
         }
     }
+    return lastResponse;
 }
+
+
+/* =========================================================================
+   Search request layer
+   =========================================================================
+   The app has three search surfaces (the search page, the popup quick search
+   and the suggestions dropdowns) and they each used to roll their own
+   debounce. The popup one had no cancellation and no ordering guard at all,
+   which is what made fast typing feel broken: typing "eminem" fired requests
+   for "em", "emi", "emin", "emine" and "eminem", each took seconds, and they
+   painted in whatever order they happened to come back — so the list would
+   settle on the results for "emi" a second after you'd finished typing.
+
+   Everything now goes through here, which provides:
+     * one debounce policy,
+     * abort of the previous in-flight request,
+     * a monotonic sequence number so a slow earlier response is dropped
+       instead of overwriting a newer one,
+     * a short-lived local cache, so backspacing to a query you just ran is
+       instant and costs no request at all.
+   ========================================================================= */
+const SearchAPI = {
+    // Client-side cache. The backend caches too, but this one also removes
+    // the round trip, which is what makes retyping feel instant.
+    _cache: new Map(),
+    _cacheTtlMs: 5 * 60 * 1000,
+    _cacheMax: 60,
+    _seq: 0,
+    _controllers: new Map(),
+
+    cacheKey(query, type) {
+        return `${type}::${(query || '').trim().toLowerCase()}`;
+    },
+
+    getCached(query, type) {
+        const key = this.cacheKey(query, type);
+        const entry = this._cache.get(key);
+        if (!entry) return null;
+        if (Date.now() > entry.expires) {
+            this._cache.delete(key);
+            return null;
+        }
+        // Refresh recency for the LRU trim below.
+        this._cache.delete(key);
+        this._cache.set(key, entry);
+        return entry.results;
+    },
+
+    setCached(query, type, results) {
+        const key = this.cacheKey(query, type);
+        this._cache.delete(key);
+        this._cache.set(key, { results, expires: Date.now() + this._cacheTtlMs });
+        while (this._cache.size > this._cacheMax) {
+            this._cache.delete(this._cache.keys().next().value);
+        }
+    },
+
+    clearCache() {
+        this._cache.clear();
+    },
+
+    // Drop entries that have aged out. Called by the periodic housekeeping
+    // sweep so an all-day session doesn't hold every search it ever ran.
+    pruneCache() {
+        const now = Date.now();
+        let removed = 0;
+        for (const [key, entry] of this._cache) {
+            if (now > entry.expires) {
+                this._cache.delete(key);
+                removed++;
+            }
+        }
+        return removed;
+    },
+
+    /**
+     * Run a search, cancelling any previous one on the same channel.
+     *
+     * Resolves to null when the response is stale (a newer request started
+     * while this one was in flight) — callers should render nothing in that
+     * case rather than painting an out-of-date list.
+     */
+    async search(query, type, channel = 'default') {
+        const q = (query || '').trim();
+        if (!q) return [];
+
+        const cached = this.getCached(q, type);
+        if (cached) return cached;
+
+        const previous = this._controllers.get(channel);
+        if (previous) previous.abort();
+
+        const controller = new AbortController();
+        this._controllers.set(channel, controller);
+        const mySeq = ++this._seq;
+
+        try {
+            const resp = await fetchWithRetry(
+                getApiUrl(`/api/search?q=${encodeURIComponent(q)}&type=${type}`),
+                { signal: controller.signal }
+            );
+            if (mySeq !== this._seq) return null;   // superseded
+            if (!resp || !resp.ok) return [];
+            const results = await resp.json();
+            if (mySeq !== this._seq) return null;
+            const list = Array.isArray(results) ? results : [];
+            this.setCached(q, type, list);
+            return list;
+        } finally {
+            if (this._controllers.get(channel) === controller) {
+                this._controllers.delete(channel);
+            }
+        }
+    },
+
+    async suggestions(query, channel = 'suggestions') {
+        const q = (query || '').trim();
+        if (q.length < 2) return [];
+
+        const previous = this._controllers.get(channel);
+        if (previous) previous.abort();
+        const controller = new AbortController();
+        this._controllers.set(channel, controller);
+
+        try {
+            const resp = await fetchWithRetry(
+                getApiUrl(`/api/suggestions?q=${encodeURIComponent(q)}`),
+                { signal: controller.signal }
+            );
+            if (!resp || !resp.ok) return [];
+            const data = await resp.json();
+            return Array.isArray(data) ? data : [];
+        } finally {
+            if (this._controllers.get(channel) === controller) {
+                this._controllers.delete(channel);
+            }
+        }
+    },
+
+    cancel(channel) {
+        const controller = this._controllers.get(channel);
+        if (controller) {
+            controller.abort();
+            this._controllers.delete(channel);
+        }
+    }
+};
+
+/**
+ * Trailing debounce with a leading-edge guard.
+ *
+ * `wait` is deliberately tuned per call site: suggestions are cheap and want
+ * to feel live, full searches are expensive and wait until typing pauses.
+ */
+function debounce(fn, wait) {
+    let timer = null;
+    const wrapped = function(...args) {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+            timer = null;
+            fn.apply(this, args);
+        }, wait);
+    };
+    wrapped.cancel = () => { clearTimeout(timer); timer = null; };
+    wrapped.flush = function(...args) {
+        clearTimeout(timer);
+        timer = null;
+        fn.apply(this, args);
+    };
+    return wrapped;
+}
+
+// How long to wait after the last keystroke. Typing speed on a phone keyboard
+// sits around 200-300ms between characters, so 320ms reliably means "they
+// stopped typing" without feeling laggy.
+const SEARCH_DEBOUNCE_MS = 320;
+const SUGGEST_DEBOUNCE_MS = 180;
 
 
 const THEME_PRESETS = {

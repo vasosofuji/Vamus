@@ -3,7 +3,7 @@
 <p align="center">
   <img src="app/src/main/res/mipmap-xxhdpi/ic_launcher.png" width="96" alt="Vamus Logo" /><br><br>
   <a href="https://github.com/vasosofuji/vamus-apk/raw/main/vamus-latest.apk">
-    <img src="https://img.shields.io/badge/📥_Download_Latest_APK-v1.0.29-1DB954?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK" />
+    <img src="https://img.shields.io/badge/📥_Download_Latest_APK-v1.0.0-1DB954?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK" />
   </a>
 </p>
 
@@ -13,7 +13,11 @@
 
 ## ✨ Features
 
-- ⚡ **Instant Playback & Zero-Delay Scrubbing**: Powered by an ExoPlayer 250 MB LRU disk cache and backend stream URL pre-fetching, seeking through songs is near-instantaneous.
+- ⚡ **Instant Playback & Zero-Delay Scrubbing**: A 250 MB LRU ExoPlayer disk cache plus backend stream-URL pre-fetching means a song you have already heard replays and scrubs with no network round trip at all.
+- 🔎 **Search That Keeps Up With You**: Typing is debounced and de-duplicated, results are cached client- and server-side, and a slow response can never overwrite a newer one — so the list never flickers or settles on a half-typed query.
+- ⤴️ **Share as a YouTube Music Link**: Share any song straight from the long-press menu or the full player.
+- ⬆️ **In-App Updates**: Vamus checks for new releases and installs them with one tap — no hunting down APK files.
+- 🗄️ **Automatic Cache Management**: Every cache is size-capped and time-limited, and a background janitor sweeps them every 15 minutes. Settings → Storage & Cache shows what is held and frees it on demand.
 - 🔁 **Full Queue & Repeat Control**: Interactive play queue with drag-to-reorder, shuffle that never repeats a track within a pass, Repeat One (`'one'`), and Repeat All (`'all'`).
 - 👆 **Long-Press Track Menu**: Hold any track for Play, Add to Queue, Like, Add to Playlist, Download for Offline, and Go to Artist.
 - 🎨 **Carousel Media Player**: Fullscreen player with swipe carousel gesture controls and pre-loaded album cover artwork previews.
@@ -59,7 +63,23 @@ Use the bottom navigation bar to switch between main views:
 ### 4. Track Actions (Long Press)
 Press and hold any track row or Recently Played card to open its context menu:
 **Play Song**, **Add to Queue**, **Like Song**, **Add to Playlist**,
-**Download for Offline**, and **Go to Artist** where available.
+**Download for Offline**, **Share**, and **Go to Artist** where available.
+The same menu opens from the **⋯** button in the full player.
+
+### 4a. Sharing a Song
+**Share** hands the song to the Android share sheet as its YouTube Music link
+(`https://music.youtube.com/watch?v=…`), so it opens in YouTube Music, a
+browser, or anywhere else the recipient prefers. If no share target is
+available the link is copied to the clipboard instead.
+
+### 4b. Storage & Cache
+**Settings → Storage & Cache** shows what Vamus is holding: cached audio,
+search and metadata results, resolved stream links, and offline downloads.
+
+You should never need to touch it — every cache is size-capped, entries expire
+on their own, and a background sweep runs every 15 minutes. The buttons are
+there for when you want the space back immediately. Neither of them deletes
+playlists, liked songs, or offline downloads.
 
 ### 5. Backing Up & Restoring Your Data
 To ensure you never lose your playlists or liked songs:
@@ -76,30 +96,77 @@ To ensure you never lose your playlists or liked songs:
 - **JDK**: Java Development Kit 17+
 - **Gradle**: Managed automatically via `./gradlew`
 
-### Building the Debug APK
-
-Run the following command in your terminal:
+### Building
 
 ```bash
-./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
 ```
+
+For a quick development build, use `./gradlew :app:assembleDebug` instead.
 
 > [!NOTE]
 > The root `build.gradle` relocates Gradle's build directory off the project tree
 > (`layout.buildDirectory`), so the APK does **not** land in `app/build/`. It is
-> written to `<buildDirectory>/app/outputs/apk/debug/app-debug.apk` — by default
-> `C:/Users/matej/.vamus_build/app/outputs/apk/debug/app-debug.apk`. Change that
+> written to `<buildDirectory>/app/outputs/apk/release/app-release.apk` — by default
+> `C:/Users/matej/.vamus_build/app/outputs/apk/release/app-release.apk`. Change that
 > line if you build on a different machine.
 
 The released build is also committed to the repo root as `vamus-latest.apk`
 (mirrored at `dist/vamus.apk`), which is what the download badge above points at.
 
-### Updating the App Without Losing Data
-When installing an updated APK over an existing version on your Android device:
-1. Keep the `applicationId` (`com.matej.vamus`) identical in `app/build.gradle`.
-2. Build the update APK with the same signing key/keystore.
-3. Increment `versionCode` in `app/build.gradle` (e.g. `versionCode 1` → `versionCode 2`).
-4. Install the new APK over the existing app. Android will preserve all your playlists, history, and settings in-place!
+### 🔑 Release Signing — read this before your next release
+
+Release builds are signed with a persistent key described by `keystore.properties`
+(both that file and `keystore/` are gitignored).
+
+> [!CAUTION]
+> **Back up `keystore/vamus-release.keystore` and `keystore.properties` somewhere
+> offline, right now.** Android refuses to install an update signed with a
+> different key than the installed app. If you lose these files, no future build
+> can ever update an existing Vamus installation — every user would have to
+> uninstall first, losing their playlists, liked songs and settings. There is no
+> recovery path.
+
+If `keystore.properties` is missing, the release build still succeeds but is
+**not** signed with the release key, and Gradle prints a warning. Such an APK
+cannot update a real installation.
+
+### Shipping an Update
+
+1. Make your changes.
+2. Bump **both** `versionCode` and `versionName` in `app/build.gradle`.
+   `versionCode` is what the in-app updater compares, so it must always increase.
+3. `./gradlew :app:assembleRelease`
+4. Copy the APK to `vamus-latest.apk` (and `dist/vamus.apk`).
+5. Update `update.json` at the repo root — `versionCode`, `versionName`,
+   `sizeBytes`, and `releaseNotes` (shown verbatim in the update sheet).
+6. Push. Installed apps pick the update up within a day, or immediately via
+   **Settings → About Vamus → Check for updates**.
+
+Set `"mandatory": true` in `update.json` to remove the "Later" button for a
+release users must not skip.
+
+### 📲 How Users Get Updates
+
+Vamus checks `update.json` in this repo at most once a day and, when a newer
+`versionCode` is published, offers a sheet that downloads the APK and hands it
+to Android's package installer. Users tap once; nothing is installed silently.
+
+Android verifies that the downloaded APK is signed with the same key as the
+installed app and shows its own confirmation screen — an APK signed with any
+other key is rejected rather than installed. That check, not the manifest URL,
+is the security boundary, which is why `update.json` is fetched over HTTPS and
+non-HTTPS `apkUrl` values are refused.
+
+On Android 8+ the user must allow Vamus to install apps once; the app detects
+this and sends them to the right settings screen instead of failing after a
+full download.
+
+In-place updates preserve all user data as long as three things hold:
+
+1. `applicationId` stays `com.matej.vamus`.
+2. Every release is signed with the **same** key.
+3. `versionCode` increases.
 
 ---
 
@@ -111,13 +178,43 @@ android/
 │   └── src/
 │       └── main/
 │           ├── assets/public/           # Web frontend the WebView actually loads (build copy, gitignored)
-│           ├── java/com/matej/vamus/    # Native Android services (ExoPlayer MediaPlaybackService, MainActivity)
+│           ├── java/com/matej/vamus/    # Native Android layer
+│           │   ├── MainActivity.java        # WebView host + the JS<->native bridge
+│           │   ├── MediaPlaybackService.java# ExoPlayer, the 250 MB audio disk cache, transport controls
+│           │   ├── PlaybackQueue.java       # Native mirror of the JS queue (works while the WebView is throttled)
+│           │   └── UpdateManager.java       # Update check, APK download, installer handoff
 │           ├── py/                      # Backend Python application logic & Flask APIs
 │           │   ├── static/              # Tracked copy of the web frontend (HTML, CSS, JS, Store, Player)
-│           │   └── app.py               # Main Python app module
+│           │   └── app.py               # Flask app: search, streams, caching, rate limiting, downloads
 │           └── res/                     # Scaled Android drawable & launcher assets
+├── tests/                               # Backend (Python) and frontend (jsdom) tests
+├── update.json                          # Update feed the in-app updater polls
+├── keystore.properties                  # Release signing credentials (gitignored — back this up!)
 └── build.gradle                         # Gradle app dependencies & Python configuration
 ```
+
+## 🧪 Tests
+
+```bash
+python -m unittest discover -s tests -p "test_*.py"
+```
+
+Backend tests. `test_app_e2e.py` exercises the live upstream paths (real
+network); `test_cache_ratelimit.py` covers the cache, single-flight and
+rate-limiting layer with no network.
+
+```bash
+npm install --no-save jsdom
+node tests/js/search.test.js
+node tests/js/app.integration.test.js
+```
+
+Frontend tests. The integration suite loads the real `index.html` and every
+shipped script into jsdom and drives the UI by typing into it, which is what
+catches the class of bug where a function is correct but re-rendering the page
+destroys the input underneath the user.
+
+---
 
 > [!NOTE]
 > **The frontend lives in two places.** Capacitor serves the UI from `assets/public/`

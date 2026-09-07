@@ -128,3 +128,11 @@ UPDATEINSTRUCTIONS.txt
 vamus_user_data.json
 app/src/main/python/downloads/
 app/src/main/py/downloads/
+
+# Release signing material.
+# Losing these means no future build can ever update an installed Vamus:
+# Android refuses an update signed with a different key. Back them up offline.
+keystore/
+keystore.properties
+*.keystore
+*.jks

@@ -53,8 +53,22 @@ class TestVamusBackendE2E(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
         self.assertTrue(data.get('ok'))
-        self.assertEqual(len(data.get('prefetching', [])), 2)
+        # Prefetch skips ids whose stream URL is already cached, so the two
+        # requested ids are split between "started now" and "already warm"
+        # depending on what earlier tests resolved. Both count as prefetched.
+        accounted = len(data.get('prefetching', [])) + data.get('alreadyCached', 0)
+        self.assertEqual(accounted, 2)
         print("[PASS] /api/prefetch parallel background prefetching verified")
+
+    def test_04b_api_prefetch_skips_cached(self):
+        """A second prefetch of the same ids must do no upstream work at all."""
+        self.client.get('/api/prefetch?ids=dQw4w9WgXcQ')
+        app.resolve_stream_url('dQw4w9WgXcQ')  # ensure it is warm
+        r = self.client.get('/api/prefetch?ids=dQw4w9WgXcQ')
+        data = r.get_json()
+        self.assertEqual(data.get('prefetching'), [])
+        self.assertEqual(data.get('alreadyCached'), 1)
+        print("[PASS] /api/prefetch skips already-cached stream URLs")
 
     def test_05_api_suggestions(self):
         r = self.client.get('/api/suggestions?q=beatles')

@@ -15,7 +15,9 @@ document.addEventListener('DOMContentLoaded', () => {
     setupLikeButtonLongPress();
     setup3DTouchMenu();
     makeScrubber('progress-track', 'progress-fill', 'progress-thumb', 'current-time');
-    
+    Updates.scheduleAutoCheck();
+    startHousekeeping();
+
     // Listen for store changes
     Store.on('playlistsChanged', () => {
         updateSidebarPlaylists();
@@ -101,65 +103,47 @@ function setupSearchSuggestions() {
     const dropdown = document.getElementById('suggestions-dropdown');
     if (!input || !dropdown) return;
     
-    let timer = null;
-    let searchTimer = null;
-    let abortController = null;
-    
     // Helper to hide dropdown and cancel pending timers/requests
     const hideAndCancel = () => {
-        clearTimeout(timer);
-        clearTimeout(searchTimer);
-        if (abortController) {
-            abortController.abort();
-            abortController = null;
-        }
+        showSuggestions.cancel();
+        SearchAPI.cancel('topbar');
         dropdown.classList.remove('show');
         dropdown.innerHTML = '';
     };
-    
-    input.addEventListener('input', () => {
+
+    const showSuggestions = debounce(async () => {
         const q = input.value.trim();
-        
-        clearTimeout(timer);
-        if (q.length < 2) {
+        if (q.length < 2) return;
+        try {
+            const suggestions = await SearchAPI.suggestions(q, 'topbar');
+            // Two guards against a stale response painting over a newer state:
+            // the field may have lost focus, or its text may have moved on
+            // while this request was in flight.
+            if (document.activeElement !== input) return;
+            if (input.value.trim() !== q) return;
+            if (!suggestions.length) {
+                dropdown.classList.remove('show');
+                dropdown.innerHTML = '';
+                return;
+            }
+            dropdown.innerHTML = suggestions.map(s =>
+                `<div class="suggestion-item" role="option" onmousedown="event.preventDefault(); selectSuggestion('${escapeAttr(s)}')">${escapeHtml(s)}</div>`
+            ).join('');
+            dropdown.classList.add('show');
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
             dropdown.classList.remove('show');
             dropdown.innerHTML = '';
-        } else {
-            timer = setTimeout(() => {
-                if (abortController) {
-                    abortController.abort();
-                }
-                abortController = new AbortController();
-                const signal = abortController.signal;
-
-                fetchWithRetry(getApiUrl(`/api/suggestions?q=${encodeURIComponent(q)}`), { signal })
-                    .then(r => r.json())
-                    .then(suggestions => {
-                        // Only show suggestions if input is still active/focused
-                        if (document.activeElement !== input) {
-                            return;
-                        }
-                        // If input has been cleared since we started the fetch, don't show
-                        if (input.value.trim().length < 2) {
-                            hideAndCancel();
-                            return;
-                        }
-                        if (!suggestions.length) { 
-                            dropdown.classList.remove('show'); 
-                            dropdown.innerHTML = '';
-                            return; 
-                        }
-                        dropdown.innerHTML = suggestions.map(s => 
-                            `<div class="suggestion-item" onmousedown="event.preventDefault(); selectSuggestion('${escapeHtml(s)}')">${escapeHtml(s)}</div>`
-                        ).join('');
-                        dropdown.classList.add('show');
-                    }).catch(err => {
-                        if (err.name === 'AbortError') return;
-                        dropdown.classList.remove('show');
-                        dropdown.innerHTML = '';
-                    });
-            }, 250);
         }
+    }, SUGGEST_DEBOUNCE_MS);
+
+    input.addEventListener('input', () => {
+        const q = input.value.trim();
+        if (q.length < 2) {
+            hideAndCancel();
+            return;
+        }
+        showSuggestions();
     });
     
     input.addEventListener('blur', () => {
@@ -713,6 +697,9 @@ function showMobilePlayer() {
                 <button class="btn-icon ${Store.isDownloaded(track.id) ? 'active' : ''}" id="mobile-download-btn" onclick="downloadCurrentTrack(this)" title="Download" style="display:flex;align-items:center;justify-content:center">
                     ${Store.isDownloaded(track.id) ? ICONS.downloadCheck : ICONS.download}
                 </button>
+                <button class="btn-icon" onclick="shareCurrentTrack(event)" title="Share" aria-label="Share this song">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+                </button>
                 <button class="btn-icon" onclick="toggleLyrics()" title="Lyrics">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
                 </button>
@@ -756,9 +743,14 @@ function openMobileMenu(event) {
         event.stopPropagation();
     }
     const track = Store.currentTrack;
-    if (track) {
-        showAddToPlaylistModal(track);
-    }
+    if (!track) return;
+    // The overflow button used to jump straight into "Add to playlist", which
+    // is not what a "more" affordance promises — Share, Add to Queue and Go to
+    // Artist were unreachable from the full player. It now opens the same
+    // context menu the long-press gesture does, so both routes offer the same
+    // actions. Its overlay sits above the fullscreen player (z-index 9999 vs
+    // 3000), so it layers correctly here.
+    show3DTouchMenu(track);
 }
 
 function togglePlaylistSong(playlistId) {
@@ -1046,6 +1038,95 @@ function showToast(message, type = 'info') {
     }, type === 'error' ? 3200 : 2000);
 }
 
+/* =============================================
+   Sharing
+   ============================================= */
+
+/**
+ * The YouTube Music link for a track.
+ *
+ * Search results already carry a `url`, but tracks reaching us from native
+ * radio, from a restored backup, or from an older cached payload may not — so
+ * the link is rebuilt from the video id whenever it's missing or isn't
+ * actually a music.youtube.com watch link.
+ */
+function getShareUrl(track) {
+    if (!track) return '';
+    const id = track.id;
+    if (track.url && /^https:\/\/music\.youtube\.com\/watch\?v=/.test(track.url)) {
+        return track.url;
+    }
+    if (!id) return track.url || '';
+    return `https://music.youtube.com/watch?v=${encodeURIComponent(id)}`;
+}
+
+/**
+ * Share a track as its YouTube Music link.
+ *
+ * Three tiers, because the WebView's capabilities vary: the native Android
+ * share sheet when the bridge is present, the Web Share API when running in a
+ * real browser, and clipboard as the last resort so the action never silently
+ * does nothing.
+ */
+async function shareTrack(track) {
+    if (!track) return;
+    const url = getShareUrl(track);
+    if (!url) {
+        showToast('No shareable link for this song', 'error');
+        return;
+    }
+
+    const artist = track.channel?.name || track.artist || '';
+    const title = artist ? `${track.title || 'Song'} — ${artist}` : (track.title || 'Song');
+
+    const ams = window.AndroidMediaSession;
+    if (ams && typeof ams.shareTrack === 'function') {
+        try {
+            ams.shareTrack(title, url);
+            return;
+        } catch (e) {
+            // fall through to the web paths below
+        }
+    }
+
+    if (navigator.share) {
+        try {
+            await navigator.share({ title, text: title, url });
+            return;
+        } catch (err) {
+            // AbortError means the user dismissed the sheet — not a failure.
+            if (err && err.name === 'AbortError') return;
+        }
+    }
+
+    if (ams && typeof ams.copyToClipboard === 'function') {
+        if (ams.copyToClipboard(url)) {
+            showToast('Link copied to clipboard', 'success');
+            return;
+        }
+    }
+    try {
+        await navigator.clipboard.writeText(url);
+        showToast('Link copied to clipboard', 'success');
+    } catch (e) {
+        showToast('Could not share this song', 'error');
+    }
+}
+
+function shareCurrentTrack(event) {
+    if (event) event.stopPropagation();
+    if (!Store.currentTrack) return;
+    shareTrack(Store.currentTrack);
+}
+
+function share3DTouchTrack(event, track) {
+    if (event) event.stopPropagation();
+    close3DTouchMenu();
+    // Let the menu's close animation finish before the system sheet slides up,
+    // otherwise the two transitions fight and the card visibly judders.
+    setTimeout(() => shareTrack(track), 160);
+}
+
 function toggleQueue() {
     const overlay = document.getElementById('queue-overlay');
     if (!overlay) return;
@@ -1278,25 +1359,41 @@ function updateTrackRowsPlayingState() {
 }
 
 /* Floating Search Widget Controllers */
-let floatingSuggestionsTimer = null;
-let floatingSearchTimer = null;
-let floatingAbortController = null;
-
 function setupFloatingSearchSuggestions() {
     const input = document.getElementById('floating-search-input');
     const dropdown = document.getElementById('floating-suggestions-dropdown');
     if (!input || !dropdown) return;
 
     const hideAndCancel = () => {
-        clearTimeout(floatingSuggestionsTimer);
-        clearTimeout(floatingSearchTimer);
-        if (floatingAbortController) {
-            floatingAbortController.abort();
-            floatingAbortController = null;
-        }
+        showSuggestions.cancel();
+        SearchAPI.cancel('floating');
         dropdown.classList.remove('show');
         dropdown.innerHTML = '';
     };
+
+    const showSuggestions = debounce(async () => {
+        const q = input.value.trim();
+        if (q.length < 2) return;
+        try {
+            const suggestions = await SearchAPI.suggestions(q, 'floating');
+            // Guard against a slow response landing after the user moved on.
+            if (document.activeElement !== input) return;
+            if (input.value.trim() !== q) return;
+            if (!suggestions.length) {
+                dropdown.classList.remove('show');
+                dropdown.innerHTML = '';
+                return;
+            }
+            dropdown.innerHTML = suggestions.map(s =>
+                `<div class="suggestion-item" role="option" onmousedown="event.preventDefault(); selectFloatingSuggestion('${escapeAttr(s)}')">${escapeHtml(s)}</div>`
+            ).join('');
+            dropdown.classList.add('show');
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            dropdown.classList.remove('show');
+            dropdown.innerHTML = '';
+        }
+    }, SUGGEST_DEBOUNCE_MS);
 
     input.addEventListener('input', () => {
         const q = input.value.trim();
@@ -1305,51 +1402,24 @@ function setupFloatingSearchSuggestions() {
             clearBtn.classList.toggle('show', q.length > 0);
         }
 
-        clearTimeout(floatingSuggestionsTimer);
         if (q.length < 2) {
+            showSuggestions.cancel();
+            SearchAPI.cancel('floating');
             dropdown.classList.remove('show');
             dropdown.innerHTML = '';
-        } else {
-            floatingSuggestionsTimer = setTimeout(() => {
-                if (floatingAbortController) {
-                    floatingAbortController.abort();
-                }
-                floatingAbortController = new AbortController();
-                const signal = floatingAbortController.signal;
-
-                fetchWithRetry(getApiUrl(`/api/suggestions?q=${encodeURIComponent(q)}`), { signal })
-                    .then(r => r.json())
-                    .then(suggestions => {
-                        if (document.activeElement !== input) return;
-                        if (input.value.trim().length < 2) {
-                            hideAndCancel();
-                            return;
-                        }
-                        if (!suggestions || !suggestions.length) {
-                            dropdown.classList.remove('show');
-                            dropdown.innerHTML = '';
-                            return;
-                        }
-                        dropdown.innerHTML = suggestions.map(s =>
-                            `<div class="suggestion-item" onmousedown="event.preventDefault(); selectFloatingSuggestion('${escapeHtml(s)}')">${escapeHtml(s)}</div>`
-                        ).join('');
-                        dropdown.classList.add('show');
-                    }).catch(err => {
-                        if (err.name === 'AbortError') return;
-                        dropdown.classList.remove('show');
-                        dropdown.innerHTML = '';
-                    });
-            }, 250);
+            return;
         }
-
-        clearTimeout(floatingSearchTimer);
-        floatingSearchTimer = setTimeout(() => {
-            if (q) {
-                const activeType = window.location.hash.includes('type=artists') ? 'artists' : 'songs';
-                navigate(`/search?q=${encodeURIComponent(q)}&type=${activeType}`);
-            }
-        }, 400);
+        showSuggestions();
     });
+
+    // NOTE: this input deliberately does not navigate as you type.
+    //
+    // It used to fire navigate('/search?q=...') 400ms after every keystroke.
+    // The router hides the floating search on /search and calls
+    // collapseFloatingSearch(), so mid-word the widget collapsed under the
+    // user's fingers, the field lost focus and the keyboard closed — then the
+    // next character reopened it. Search now runs on Enter, on the search
+    // button, or on picking a suggestion.
 
     input.addEventListener('blur', () => {
         setTimeout(() => {
@@ -1592,6 +1662,10 @@ function show3DTouchMenu(track, targetEl) {
                     ${downloadIcon}
                     <span>${downloadLabel}</span>
                 </button>
+                <button class="touch-menu-btn" onclick="share3DTouchTrack(event, ${trackJson})">
+                    ${ICONS.share}
+                    <span>Share</span>
+                </button>
                 ${artistId ? `<button class="touch-menu-btn" onclick="open3DTouchArtist(event, '${escapeAttr(encodeURIComponent(artistId))}')">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
                     <span>Go to Artist</span>
@@ -1677,7 +1751,7 @@ function performFloatingSearch() {
 
 // Popup Search Modal Overlay Logic
 window._popupSearchType = 'songs';
-window._popupSearchTimer = null;
+// Popup search debouncing now lives in _debouncedPopupSearch (see below).
 
 function openPopupSearch(event) {
     if (event) event.stopPropagation();
@@ -1727,11 +1801,19 @@ function clearPopupSearch() {
 }
 
 function switchPopupSearchType(type) {
+    if (window._popupSearchType === type) return;
     window._popupSearchType = type;
     document.getElementById('popup-chip-songs')?.classList.toggle('active', type === 'songs');
     document.getElementById('popup-chip-artists')?.classList.toggle('active', type === 'artists');
+    // Switching tab is an explicit action, so run immediately rather than
+    // waiting out the typing debounce.
+    _debouncedPopupSearch.cancel();
     performPopupSearch();
 }
+
+// Debounced so a burst of keystrokes produces exactly one search, and only
+// once typing has actually paused.
+const _debouncedPopupSearch = debounce(() => performPopupSearch(), SEARCH_DEBOUNCE_MS);
 
 function handlePopupSearchInput() {
     const input = document.getElementById('popup-search-input');
@@ -1739,16 +1821,70 @@ function handlePopupSearchInput() {
     if (!input) return;
     const q = input.value.trim();
     if (clearBtn) clearBtn.classList.toggle('show', q.length > 0);
-    
-    clearTimeout(window._popupSearchTimer);
-    if (q.length >= 2) {
-        window._popupSearchTimer = setTimeout(() => {
-            performPopupSearch();
-        }, 200);
+
+    if (q.length < 2) {
+        _debouncedPopupSearch.cancel();
+        SearchAPI.cancel('popup');
+        const resultsEl = document.getElementById('popup-search-results');
+        if (resultsEl && q.length === 0) {
+            resultsEl.innerHTML = '<div class="empty-state"><h3>Quick Search</h3><p>Type to find songs and artists</p></div>';
+        }
+        return;
+    }
+
+    // A query we have already run comes back with no request and no spinner,
+    // so backspacing through a word doesn't flash the list.
+    const type = window._popupSearchType || 'songs';
+    const cached = SearchAPI.getCached(q, type);
+    if (cached) {
+        _debouncedPopupSearch.cancel();
+        renderPopupSearchResults(cached, type);
+        return;
+    }
+
+    _debouncedPopupSearch();
+}
+
+function renderPopupSearchResults(results, type) {
+    const resultsEl = document.getElementById('popup-search-results');
+    if (!resultsEl) return;
+
+    if (!results || !results.length) {
+        resultsEl.innerHTML = `<div class="empty-state"><h3>No ${type === 'artists' ? 'artists' : 'songs'} found</h3><p>Try a different spelling</p></div>`;
+        return;
+    }
+    if (type === 'artists') {
+        let grid = '<div class="card-grid">';
+        results.forEach(a => {
+            if (typeof rememberArtistName === 'function') rememberArtistName(a.id, a.name);
+            grid += `<div class="artist-card" onclick="closePopupSearch(); navigate('/artist/${encodeURIComponent(a.id)}')">
+                <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" loading="lazy">
+                <div class="artist-card-name">${escapeHtml(a.name)}</div>
+                <div class="artist-card-type">Artist</div>
+            </div>`;
+        });
+        grid += '</div>';
+        resultsEl.innerHTML = grid;
+    } else {
+        renderTrackList(results, resultsEl, { singleTrackQueue: true });
     }
 }
 
-function performPopupSearch() {
+/**
+ * The search field's action key.
+ *
+ * Cancels the pending typing debounce so the tap produces exactly one request
+ * rather than one now and another when the timer expires, and dismisses the
+ * keyboard so the results get the whole screen.
+ */
+function submitPopupSearch() {
+    _debouncedPopupSearch.cancel();
+    const input = document.getElementById('popup-search-input');
+    if (input) input.blur();
+    performPopupSearch();
+}
+
+async function performPopupSearch() {
     const input = document.getElementById('popup-search-input');
     const resultsEl = document.getElementById('popup-search-results');
     if (!input || !resultsEl) return;
@@ -1757,35 +1893,30 @@ function performPopupSearch() {
         resultsEl.innerHTML = '<div class="empty-state"><h3>Quick Search</h3><p>Type to find songs and artists</p></div>';
         return;
     }
-    
+
     const type = window._popupSearchType || 'songs';
-    resultsEl.innerHTML = '<div class="page-loader"><div class="spinner"></div></div>';
-    
-    fetchWithRetry(getApiUrl(`/api/search?q=${encodeURIComponent(query)}&type=${type}`))
-        .then(r => r.json())
-        .then(results => {
-            if (!results || !results.length) {
-                resultsEl.innerHTML = `<div class="empty-state"><h3>No ${type} found</h3></div>`;
-                return;
-            }
-            if (type === 'artists') {
-                let grid = '<div class="card-grid">';
-                results.forEach(a => {
-                    if (typeof rememberArtistName === 'function') rememberArtistName(a.id, a.name);
-                    grid += `<div class="artist-card" onclick="closePopupSearch(); navigate('/artist/${encodeURIComponent(a.id)}')">
-                        <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" loading="lazy">
-                        <div class="artist-card-name">${escapeHtml(a.name)}</div>
-                        <div class="artist-card-type">Artist</div>
-                    </div>`;
-                });
-                grid += '</div>';
-                resultsEl.innerHTML = grid;
-            } else {
-                renderTrackList(results, resultsEl, { singleTrackQueue: true });
-            }
-        }).catch(() => {
-            resultsEl.innerHTML = '<div class="empty-state"><h3>Search failed</h3></div>';
-        });
+
+    // Only show the spinner when there is nothing on screen yet. Replacing an
+    // existing result list with a spinner on every refinement was the "flashing"
+    // half of the glitch; keeping the old list up until the new one is ready
+    // reads as the list updating rather than the page resetting.
+    if (!resultsEl.querySelector('.track-list, .card-grid')) {
+        resultsEl.innerHTML = '<div class="page-loader"><div class="spinner"></div></div>';
+    } else {
+        resultsEl.classList.add('results-refreshing');
+    }
+
+    try {
+        const results = await SearchAPI.search(query, type, 'popup');
+        // null means a newer search superseded this one — leave the DOM alone.
+        if (results === null) return;
+        renderPopupSearchResults(results, type);
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        resultsEl.innerHTML = '<div class="empty-state"><h3>Search failed</h3><p>Check your connection and try again</p></div>';
+    } finally {
+        resultsEl.classList.remove('results-refreshing');
+    }
 }
 
 window._isScrubbing = false;
@@ -1985,7 +2116,7 @@ function showAddToPlaylistModal(track) {
             playlistsHtml += `<div class="modal-playlist-item" style="display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: rgba(255,255,255,0.05); border-radius: var(--radius-sm); cursor: pointer;" onclick="event.stopPropagation(); toggleSongInPlaylist('${pl.id}', ${escapeAttr(JSON.stringify(track))}, this)">
                 <div style="display: flex; flex-direction: column;">
                     <span style="font-weight: 500; font-size: 0.95rem; color: var(--text-primary);">${escapeHtml(pl.name)}</span>
-                    <span class="pl-count-sub" style="font-size: 0.8rem; color: var(--text-muted); transition: transform 0.2s ease;">${pl.tracks.length} songs</span>
+                    <span class="pl-count-sub" style="font-size: 0.8rem; color: var(--text-muted); transition: transform 0.2s ease;">${pluralize(pl.tracks.length, 'song')}</span>
                 </div>
                 <div class="playlist-check-indicator" style="display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:${hasSong ? 'var(--primary-color)' : 'rgba(255,255,255,0.08)'};color:${hasSong ? '#000000' : 'rgba(255,255,255,0.3)'};transition:all 0.2s ease;">
                     ${checkIcon}
@@ -2036,7 +2167,7 @@ function toggleSongInPlaylist(playlistId, track, el) {
             setTimeout(() => indicator.style.transform = 'scale(1)', 200);
         }
         if (countEl) {
-            countEl.textContent = `${newCount} songs`;
+            countEl.textContent = pluralize(newCount, 'song');
         }
         showToast(`Removed from ${pl.name}`);
     } else {
@@ -2051,7 +2182,7 @@ function toggleSongInPlaylist(playlistId, track, el) {
             setTimeout(() => indicator.style.transform = 'scale(1)', 200);
         }
         if (countEl) {
-            countEl.textContent = `${newCount} songs`;
+            countEl.textContent = pluralize(newCount, 'song');
         }
         showToast(`Added to ${pl.name}`);
     }
@@ -2691,6 +2822,8 @@ function openAboutModal() {
     const overlay = document.getElementById('modal-overlay');
     if (!overlay) return;
 
+    const canUpdate = typeof Updates !== 'undefined' && Updates.available();
+
     overlay.style.display = 'flex';
     overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:400px">
         <h3>ℹ️ About Vamus</h3>
@@ -2698,10 +2831,337 @@ function openAboutModal() {
         <p style="font-size:0.85rem;color:var(--text-secondary);margin-top:0.25rem">Version ${escapeHtml(getAppVersionLabel())} (Flask + ExoPlayer + Capacitor)</p>
         <p style="font-size:0.82rem;color:var(--text-muted);margin-top:0.75rem">Powered by ExoPlayer, YouTube Music API, and custom theme engines.</p>
 
+        ${canUpdate ? `<button class="modal-btn" style="width:100%;margin-top:1rem;background:var(--surface-color);border:1px solid var(--border-color);color:var(--text-primary);font-size:0.87rem" onclick="Updates.check(true)">Check for updates</button>
+        <p style="font-size:0.76rem;color:var(--text-muted);margin-top:0.5rem">Vamus also checks once a day on its own.</p>` : ''}
+
         <div class="modal-actions" style="margin-top:1.5rem">
             <button class="modal-btn create" onclick="closeModal()">Close</button>
         </div>
     </div>`;
+}
+
+/* =============================================
+   Client-side housekeeping
+   =============================================
+   The backend sweeps its own caches on a timer. The WebView holds a few
+   bounded structures of its own (search results, preloaded artwork, the
+   rendered-track-list registry), and a listening session can run for hours, so
+   they get the same treatment rather than growing until the WebView is killed.
+   ============================================= */
+function startHousekeeping(intervalMs = 10 * 60 * 1000) {
+    if (window._housekeepingTimer) return;
+    window._housekeepingTimer = setInterval(() => {
+        try {
+            if (typeof SearchAPI !== 'undefined') SearchAPI.pruneCache();
+            if (typeof pruneArtCache === 'function') pruneArtCache();
+        } catch (e) {}
+    }, intervalMs);
+}
+
+/* =============================================
+   In-app updates
+   =============================================
+   Vamus ships as a sideloaded APK, so there is no store to push updates. This
+   checks a small JSON manifest in the release repo, and if a newer build
+   exists, downloads it and hands it to Android's package installer. Android
+   itself shows the confirmation prompt and verifies the signature, so an APK
+   signed with a different key is refused rather than installed.
+   ============================================= */
+const Updates = {
+    _checking: false,
+    _downloading: false,
+    _latest: null,
+    // Only nag once a day, and never during the first moments of a session.
+    CHECK_INTERVAL_MS: 24 * 60 * 60 * 1000,
+
+    available() {
+        const ams = window.AndroidMediaSession;
+        return !!(ams && typeof ams.checkForUpdate === 'function');
+    },
+
+    /** Fire a check. `manual` surfaces "you're up to date" and errors. */
+    check(manual = false) {
+        if (!this.available()) {
+            if (manual) showToast('Updates are only available in the Android app', 'info');
+            return;
+        }
+        if (this._checking) return;
+        this._checking = true;
+        this._manual = manual;
+        if (manual) showToast('Checking for updates…', 'info');
+        try {
+            window.AndroidMediaSession.checkForUpdate();
+        } catch (e) {
+            this._checking = false;
+            if (manual) showToast('Could not check for updates', 'error');
+        }
+    },
+
+    /** Called from native with the manifest comparison result. */
+    _onCheckResult(result) {
+        this._checking = false;
+        const manual = this._manual;
+        this._manual = false;
+
+        try { localStorage.setItem('lastUpdateCheck', String(Date.now())); } catch (e) {}
+
+        if (!result || !result.ok) {
+            if (manual) showToast('Could not check for updates', 'error');
+            return;
+        }
+        if (!result.updateAvailable) {
+            this._latest = null;
+            if (manual) showToast('Vamus is up to date', 'success');
+            return;
+        }
+
+        this._latest = result;
+
+        // An automatic check respects a version the user has already dismissed;
+        // an explicit "Check for updates" always shows the sheet.
+        if (!manual && !result.mandatory) {
+            let skipped = null;
+            try { skipped = localStorage.getItem('skippedUpdateVersion'); } catch (e) {}
+            if (skipped && String(skipped) === String(result.versionCode)) return;
+        }
+        this.showSheet(result);
+    },
+
+    showSheet(info) {
+        const overlay = document.getElementById('modal-overlay');
+        if (!overlay) return;
+
+        const size = info.sizeBytes ? ` · ${formatBytes(info.sizeBytes)}` : '';
+        const notes = (info.releaseNotes || '').trim();
+
+        overlay.style.display = 'flex';
+        overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:420px">
+            <h3>⬆️ Update available</h3>
+            <p style="font-size:0.92rem;color:var(--text-primary);margin-top:0.6rem">
+                Vamus ${escapeHtml(info.versionName || '')}${size}
+            </p>
+            ${notes ? `<div style="margin-top:0.8rem;padding:0.75rem;background:rgba(255,255,255,0.04);border-radius:var(--radius-sm);font-size:0.83rem;color:var(--text-secondary);white-space:pre-wrap;max-height:170px;overflow:auto">${escapeHtml(notes)}</div>` : ''}
+            <p style="font-size:0.78rem;color:var(--text-muted);margin-top:0.8rem">
+                Your playlists, liked songs and settings are kept.
+            </p>
+            <div id="update-progress-wrap" style="display:none;margin-top:1rem">
+                <div style="height:6px;background:rgba(255,255,255,0.1);border-radius:3px;overflow:hidden">
+                    <div id="update-progress-bar" style="height:100%;width:0%;background:var(--primary-color);transition:width 0.2s ease"></div>
+                </div>
+                <div id="update-progress-label" style="font-size:0.78rem;color:var(--text-secondary);margin-top:6px">Starting…</div>
+            </div>
+            <div class="modal-actions" id="update-actions" style="margin-top:1.4rem">
+                ${info.mandatory ? '' : '<button class="modal-btn cancel" onclick="Updates.skip()">Later</button>'}
+                <button class="modal-btn create" onclick="Updates.install()">Update now</button>
+            </div>
+        </div>`;
+    },
+
+    skip() {
+        if (this._latest) {
+            try { localStorage.setItem('skippedUpdateVersion', String(this._latest.versionCode)); } catch (e) {}
+        }
+        closeModal();
+    },
+
+    install() {
+        if (!this._latest || !this._latest.apkUrl) return;
+        const ams = window.AndroidMediaSession;
+        if (!ams) return;
+
+        // Android 8+ requires explicit permission to install from this app.
+        // Asking up front is clearer than letting the install silently fail
+        // after a full download.
+        try {
+            if (typeof ams.canInstallUpdates === 'function' && !ams.canInstallUpdates()) {
+                showToast('Allow Vamus to install apps, then tap Update again', 'info');
+                ams.openInstallPermissionSettings();
+                return;
+            }
+        } catch (e) {}
+
+        this._downloading = true;
+        const wrap = document.getElementById('update-progress-wrap');
+        const actions = document.getElementById('update-actions');
+        if (wrap) wrap.style.display = 'block';
+        if (actions) actions.style.display = 'none';
+
+        try {
+            ams.downloadAndInstallUpdate(this._latest.apkUrl);
+        } catch (e) {
+            this._onError('Could not start the download');
+        }
+    },
+
+    _onProgress(percent, written, total) {
+        const bar = document.getElementById('update-progress-bar');
+        const label = document.getElementById('update-progress-label');
+        if (bar) bar.style.width = Math.max(0, Math.min(100, percent)) + '%';
+        if (label) label.textContent = `Downloading… ${percent}% (${formatBytes(written)} of ${formatBytes(total)})`;
+    },
+
+    _onComplete() {
+        this._downloading = false;
+        const label = document.getElementById('update-progress-label');
+        if (label) label.textContent = 'Download complete — follow the installer prompt.';
+        showToast('Update downloaded', 'success');
+    },
+
+    _onError(message) {
+        this._downloading = false;
+        const wrap = document.getElementById('update-progress-wrap');
+        const actions = document.getElementById('update-actions');
+        if (wrap) wrap.style.display = 'none';
+        if (actions) actions.style.display = '';
+        showToast('Update failed: ' + (message || 'unknown error'), 'error');
+    },
+
+    /**
+     * Check on launch, at most once a day, and only after the app has settled.
+     * Doing it immediately would compete with the first search and the Flask
+     * server's cold start for the same connection.
+     */
+    scheduleAutoCheck() {
+        if (!this.available()) return;
+        let last = 0;
+        try { last = parseInt(localStorage.getItem('lastUpdateCheck') || '0', 10); } catch (e) {}
+        if (Date.now() - last < this.CHECK_INTERVAL_MS) return;
+        setTimeout(() => this.check(false), 8000);
+    }
+};
+window.Updates = Updates;
+
+/* =============================================
+   Storage & Cache
+   ============================================= */
+
+function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined || bytes < 0) return '—';
+    if (bytes < 1024) return bytes + ' B';
+    const units = ['KB', 'MB', 'GB'];
+    let value = bytes / 1024;
+    let i = 0;
+    while (value >= 1024 && i < units.length - 1) {
+        value /= 1024;
+        i++;
+    }
+    return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[i]}`;
+}
+
+function openStorageCacheModal() {
+    const overlay = document.getElementById('modal-overlay');
+    if (!overlay) return;
+
+    overlay.style.display = 'flex';
+    overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:460px">
+        <h3>💾 Storage &amp; Cache</h3>
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin-top:0.5rem">
+            Vamus manages all of this automatically — caches are size-capped, expire on their own,
+            and are swept every 15 minutes. Use these controls only if you want the space back now.
+        </p>
+        <div id="storage-cache-body" style="margin-top:1rem">
+            <div class="page-loader"><div class="spinner"></div></div>
+        </div>
+        <div class="modal-actions" style="margin-top:1.5rem">
+            <button class="modal-btn cancel" onclick="closeModal()">Close</button>
+        </div>
+    </div>`;
+
+    refreshStorageCacheStats();
+}
+
+async function refreshStorageCacheStats() {
+    const body = document.getElementById('storage-cache-body');
+    if (!body) return;
+
+    let stats = null;
+    try {
+        const resp = await fetchWithRetry(getApiUrl('/api/cache/stats'));
+        if (resp && resp.ok) stats = await resp.json();
+    } catch (e) {}
+
+    // Audio cache size comes from the native ExoPlayer cache, not the backend.
+    let audio = { available: false };
+    try {
+        const ams = window.AndroidMediaSession;
+        if (ams && typeof ams.getAudioCacheInfo === 'function') {
+            audio = JSON.parse(ams.getAudioCacheInfo());
+        }
+    } catch (e) {}
+
+    if (!body.isConnected) return;
+
+    const metadataEntries = stats
+        ? (stats.caches || []).reduce((sum, c) => sum + c.entries, 0)
+        : 0;
+    const hits = stats ? (stats.caches || []).reduce((s, c) => s + c.hits, 0) : 0;
+    const misses = stats ? (stats.caches || []).reduce((s, c) => s + c.misses, 0) : 0;
+    const hitRate = (hits + misses) > 0 ? Math.round((hits / (hits + misses)) * 100) : null;
+
+    // Label and value sit on one line, with the explanatory note beneath the
+    // pair. Putting the value in the same flex row as the note squeezed both
+    // on a phone-width screen and wrapped "Search & metadata" onto two lines.
+    const row = (icon, label, value, note) => `
+        <div style="display:flex;gap:12px;padding:0.7rem 0;border-bottom:1px solid rgba(255,255,255,0.07)">
+            <span style="font-size:1.15rem;width:22px;flex-shrink:0;line-height:1.4">${icon}</span>
+            <div style="flex:1;min-width:0">
+                <div style="display:flex;align-items:baseline;gap:10px">
+                    <span style="font-size:0.9rem;font-weight:600;color:var(--text-primary);flex:1;min-width:0">${label}</span>
+                    <span style="font-size:0.85rem;font-weight:700;color:var(--text-secondary);white-space:nowrap;flex-shrink:0">${value}</span>
+                </div>
+                <div style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;line-height:1.35">${note}</div>
+            </div>
+        </div>`;
+
+    let html = '';
+    html += row('🎵', 'Audio cache',
+        audio.available ? `${formatBytes(audio.bytes)} / ${formatBytes(audio.limitBytes)}` : 'Not started',
+        'Songs you have played, kept for instant replay and seeking');
+    html += row('🔎', 'Search &amp; metadata',
+        `${metadataEntries} entries${hitRate !== null ? ` · ${hitRate}% hits` : ''}`,
+        'Search results, artists, albums and lyrics');
+    html += row('🔗', 'Stream links',
+        stats ? String(stats.streamUrlEntries) : '—',
+        'Resolved playback URLs, expire on their own');
+    html += row('📥', 'Offline downloads',
+        stats ? `${pluralize(stats.downloads.tracks, 'track')} · ${formatBytes(stats.downloads.bytes)}` : '—',
+        'Never cleared automatically — manage these in Offline Downloads');
+
+    html += `<div style="display:flex;gap:8px;margin-top:1.1rem;flex-wrap:wrap">
+        <button class="modal-btn" style="background:var(--surface-color);border:1px solid var(--border-color);color:var(--text-primary);flex:1;min-width:130px;font-size:0.85rem" onclick="clearMetadataCache()">Clear search cache</button>
+        <button class="modal-btn" style="background:var(--surface-color);border:1px solid var(--border-color);color:var(--text-primary);flex:1;min-width:130px;font-size:0.85rem" onclick="clearAudioCacheAction()">Clear audio cache</button>
+    </div>
+    <p style="font-size:0.76rem;color:var(--text-muted);margin-top:0.7rem">
+        Neither button touches your playlists, liked songs, or offline downloads.
+    </p>`;
+
+    body.innerHTML = html;
+}
+
+async function clearMetadataCache() {
+    try {
+        await fetchWithRetry(getApiUrl('/api/cache/clear'), { method: 'POST' });
+        if (typeof SearchAPI !== 'undefined') SearchAPI.clearCache();
+        showToast('Search cache cleared', 'success');
+    } catch (e) {
+        showToast('Could not clear cache', 'error');
+    }
+    refreshStorageCacheStats();
+}
+
+function clearAudioCacheAction() {
+    try {
+        const ams = window.AndroidMediaSession;
+        if (ams && typeof ams.clearAudioCache === 'function') {
+            ams.clearAudioCache();
+            showToast('Audio cache cleared', 'success');
+        } else {
+            showToast('Audio cache is not available here', 'info');
+        }
+    } catch (e) {
+        showToast('Could not clear audio cache', 'error');
+    }
+    refreshStorageCacheStats();
 }
 
 function openDangerZoneModal() {
@@ -2806,7 +3266,7 @@ function openPlaylistCustomizerModal(playlistId) {
                 <img id="pl-modal-cover-preview" src="${pl.coverImage || (pl.tracks && pl.tracks[0] ? getTrackThumbnail(pl.tracks[0]) : FALLBACK_IMG)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" style="width:52px;height:52px;border-radius:var(--radius-sm);object-fit:cover;box-shadow:0 4px 12px rgba(0,0,0,0.4)">
                 <div>
                     <div style="font-weight:700;font-size:1.1rem;color:#ffffff;text-shadow:0 2px 4px rgba(0,0,0,0.6)">${escapeHtml(pl.name)}</div>
-                    <div style="font-size:0.8rem;color:rgba(255,255,255,0.8)">${pl.tracks.length} tracks</div>
+                    <div style="font-size:0.8rem;color:rgba(255,255,255,0.8)">${pluralize(pl.tracks.length, 'track')}</div>
                 </div>
             </div>
         </div>

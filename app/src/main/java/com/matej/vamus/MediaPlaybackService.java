@@ -50,20 +50,155 @@ public class MediaPlaybackService extends Service {
     private static final long RETRY_DELAY_MS = 700;
 
     private static MediaPlaybackService instance;
-    private static SimpleCache downloadCache;
+    private static SimpleCache audioCache;
 
+    /** Audio disk cache budget. Evicted least-recently-used first. */
+    public static final long AUDIO_CACHE_BYTES = 250 * 1024 * 1024L;   // 250 MB
+
+    /**
+     * Shared on-disk audio cache.
+     *
+     * This is created once per process. Opening a second SimpleCache over the
+     * same directory throws, so the crossfade player and the main player must
+     * both go through here.
+     */
     private synchronized SimpleCache getCache() {
-        if (downloadCache == null) {
+        if (audioCache == null) {
             try {
                 java.io.File cacheDir = new java.io.File(getCacheDir(), "media_cache");
-                LeastRecentlyUsedCacheEvictor evictor = new LeastRecentlyUsedCacheEvictor(250 * 1024 * 1024L); // 250 MB LRU disk cache
-                downloadCache = new SimpleCache(cacheDir, evictor, new StandaloneDatabaseProvider(getApplicationContext()));
+                LeastRecentlyUsedCacheEvictor evictor =
+                        new LeastRecentlyUsedCacheEvictor(AUDIO_CACHE_BYTES);
+                audioCache = new SimpleCache(cacheDir, evictor,
+                        new StandaloneDatabaseProvider(getApplicationContext()));
             } catch (Exception e) {
                 dbg("Failed to initialize SimpleCache: " + e);
             }
         }
-        return downloadCache;
+        return audioCache;
     }
+
+    /** Bytes currently held by the audio cache, or -1 if it isn't open. */
+    public static long getAudioCacheBytes() {
+        try {
+            return audioCache != null ? audioCache.getCacheSpace() : -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Drop every cached audio chunk.
+     *
+     * Keys are removed one at a time rather than deleting the directory,
+     * because SimpleCache holds an open index over it - wiping the folder
+     * underneath a live instance corrupts that index and breaks playback until
+     * the process restarts.
+     */
+    public static synchronized int clearAudioCache() {
+        if (audioCache == null) return 0;
+        int removed = 0;
+        try {
+            for (String key : new java.util.HashSet<>(audioCache.getKeys())) {
+                for (androidx.media3.datasource.cache.CacheSpan span : audioCache.getCachedSpans(key)) {
+                    try {
+                        audioCache.removeSpan(span);
+                        removed++;
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception e) {
+            dbg("clearAudioCache error: " + e);
+        }
+        return removed;
+    }
+    /**
+     * Cache key derived from the track id rather than the full URL.
+     *
+     * Playback URLs are not stable: the error path retries with `&refresh=1`
+     * and the JS layer appends a `&t=<timestamp>` cache-buster. Keying on the
+     * raw URL would file each of those as a separate cache entry, so a retried
+     * track would be downloaded again and stored twice while the copy already
+     * on disk went unused. Keying on the id means every variant of the same
+     * song shares one entry.
+     *
+     */
+    private static final androidx.media3.datasource.cache.CacheKeyFactory VAMUS_CACHE_KEY_FACTORY =
+            new androidx.media3.datasource.cache.CacheKeyFactory() {
+                @Override
+                public String buildCacheKey(androidx.media3.datasource.DataSpec dataSpec) {
+                    if (dataSpec.key != null) return dataSpec.key;
+                    String url = dataSpec.uri != null ? dataSpec.uri.toString() : "";
+                    String id = shortId(url);
+                    return (id != null && !id.isEmpty()) ? "vamus:" + id : url;
+                }
+            };
+
+    /** True for URLs served from the offline downloads folder. */
+    private static boolean isOfflineUrl(String url) {
+        return url != null && url.contains("/api/downloads/audio/");
+    }
+
+    /**
+     * Chooses per-request whether to go through the disk cache.
+     *
+     * Offline downloads are already complete files on disk; running them
+     * through the media cache would store the same audio a second time and
+     * evict genuinely useful stream data to do it. The decision can only be
+     * made once the URI is known, which is at open() time rather than at
+     * factory time — hence this small delegating source.
+     */
+    private static final class CacheBypassingDataSource
+            implements androidx.media3.datasource.DataSource {
+        private final androidx.media3.datasource.DataSource cached;
+        private final androidx.media3.datasource.DataSource direct;
+        private androidx.media3.datasource.DataSource active;
+
+        CacheBypassingDataSource(androidx.media3.datasource.DataSource cached,
+                                 androidx.media3.datasource.DataSource direct) {
+            this.cached = cached;
+            this.direct = direct;
+        }
+
+        @Override
+        public void addTransferListener(androidx.media3.datasource.TransferListener listener) {
+            cached.addTransferListener(listener);
+            direct.addTransferListener(listener);
+        }
+
+        @Override
+        public long open(androidx.media3.datasource.DataSpec dataSpec) throws java.io.IOException {
+            String url = dataSpec.uri != null ? dataSpec.uri.toString() : "";
+            active = isOfflineUrl(url) ? direct : cached;
+            return active.open(dataSpec);
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws java.io.IOException {
+            return active.read(buffer, offset, length);
+        }
+
+        @Override
+        public android.net.Uri getUri() {
+            return active != null ? active.getUri() : null;
+        }
+
+        @Override
+        public java.util.Map<String, java.util.List<String>> getResponseHeaders() {
+            return active != null ? active.getResponseHeaders() : java.util.Collections.emptyMap();
+        }
+
+        @Override
+        public void close() throws java.io.IOException {
+            if (active != null) {
+                try {
+                    active.close();
+                } finally {
+                    active = null;
+                }
+            }
+        }
+    }
+
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private boolean isForeground = false;
@@ -270,8 +405,45 @@ public class MediaPlaybackService extends Service {
                 .setReadTimeoutMs(30000)
                 .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36");
 
-        androidx.media3.datasource.DefaultDataSource.Factory dataSourceFactory =
+        androidx.media3.datasource.DataSource.Factory dataSourceFactory =
                 new androidx.media3.datasource.DefaultDataSource.Factory(this, http);
+
+        // Put the LRU disk cache in front of the network.
+        //
+        // This cache was previously constructed but never attached to
+        // anything, so despite the 250 MB budget nothing was ever cached:
+        // replaying a song you just heard, or scrubbing backwards in it,
+        // re-downloaded the audio every time. Wiring it in means a track
+        // played once is served from disk afterwards — instant seeking, no
+        // repeat data cost, and it keeps playing across a brief connection
+        // drop.
+        //
+        // FLAG_IGNORE_CACHE_ON_ERROR keeps a cache fault from being fatal:
+        // playback falls through to the network instead of failing.
+        SimpleCache cache = getCache();
+        if (cache != null) {
+            final androidx.media3.datasource.DataSource.Factory upstream = dataSourceFactory;
+            final CacheDataSource.Factory cachedFactory = new CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(upstream)
+                    .setCacheKeyFactory(VAMUS_CACHE_KEY_FACTORY)
+                    .setCacheWriteDataSinkFactory(
+                            new androidx.media3.datasource.cache.CacheDataSink.Factory()
+                                    .setCache(cache)
+                                    // 5 MB fragments: small enough that a
+                                    // partially played track still caches what
+                                    // was heard, large enough to avoid churn.
+                                    .setFragmentSize(5 * 1024 * 1024L))
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+
+            dataSourceFactory = new androidx.media3.datasource.DataSource.Factory() {
+                @Override
+                public androidx.media3.datasource.DataSource createDataSource() {
+                    return new CacheBypassingDataSource(
+                            cachedFactory.createDataSource(), upstream.createDataSource());
+                }
+            };
+        }
 
         androidx.media3.common.AudioAttributes audioAttributes =
                 new androidx.media3.common.AudioAttributes.Builder()

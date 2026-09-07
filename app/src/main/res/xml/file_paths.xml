@@ -2,4 +2,7 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
+    <!-- Downloaded update APKs are handed to the system package installer
+         through this provider; a raw file:// URI is rejected from API 24 on. -->
+    <cache-path name="updates" path="updates/" />
 </paths>

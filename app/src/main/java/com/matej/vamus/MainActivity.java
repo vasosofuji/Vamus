@@ -405,6 +405,136 @@ public class MainActivity extends BridgeActivity {
                     @Override public void run() { finish(); }
                 });
             }
+
+            /**
+             * Open the system share sheet.
+             *
+             * The WebView has no usable Web Share API on a file:// origin, and
+             * navigator.share is unavailable in this context, so sharing has to
+             * go through a native ACTION_SEND intent.
+             */
+            @JavascriptInterface
+            public void shareTrack(final String title, final String url) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            Intent share = new Intent(Intent.ACTION_SEND);
+                            share.setType("text/plain");
+                            String subject = (title == null || title.isEmpty()) ? "Shared from Vamus" : title;
+                            share.putExtra(Intent.EXTRA_SUBJECT, subject);
+                            // Body is "<title>\n<link>" so messaging apps that
+                            // show a preview still render the link card, while
+                            // plain-text targets keep the song name.
+                            share.putExtra(Intent.EXTRA_TEXT,
+                                    (title == null || title.isEmpty()) ? url : subject + "\n" + url);
+                            Intent chooser = Intent.createChooser(share, "Share song");
+                            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(chooser);
+                        } catch (Exception e) {
+                            android.util.Log.e("Vamus", "shareTrack failed", e);
+                        }
+                    }
+                });
+            }
+
+            /** Copy to the clipboard — the fallback when no share target exists. */
+            @JavascriptInterface
+            public boolean copyToClipboard(final String text) {
+                try {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm == null) return false;
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Vamus", text));
+                    return true;
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+
+            /** Bytes held by the ExoPlayer audio cache, for Settings. */
+            @JavascriptInterface
+            public String getAudioCacheInfo() {
+                try {
+                    long used = MediaPlaybackService.getAudioCacheBytes();
+                    return new org.json.JSONObject()
+                            .put("bytes", used)
+                            .put("limitBytes", MediaPlaybackService.AUDIO_CACHE_BYTES)
+                            .put("available", used >= 0)
+                            .toString();
+                } catch (Exception e) {
+                    return "{\"available\":false}";
+                }
+            }
+
+            /** Empty the audio cache. Offline downloads are untouched. */
+            @JavascriptInterface
+            public int clearAudioCache() {
+                return MediaPlaybackService.clearAudioCache();
+            }
+
+            /** Installed versionCode, so the updater can compare against the feed. */
+            @JavascriptInterface
+            public long getVersionCode() {
+                return installedVersionCode();
+            }
+
+            /**
+             * Ask the release feed whether a newer build exists.
+             * Result arrives asynchronously via Updates._onCheckResult(json).
+             */
+            @JavascriptInterface
+            public void checkForUpdate() {
+                UpdateManager.checkForUpdate(MainActivity.this, installedVersionCode(),
+                        new UpdateManager.Callback() {
+                            @Override
+                            public void onResult(String json) {
+                                triggerJsEvent("if (window.Updates && Updates._onCheckResult) {"
+                                        + " Updates._onCheckResult(" + json + "); }");
+                            }
+                        });
+            }
+
+            /** Download the update APK and hand it to the system installer. */
+            @JavascriptInterface
+            public void downloadAndInstallUpdate(final String apkUrl) {
+                UpdateManager.downloadAndInstall(MainActivity.this, apkUrl,
+                        new UpdateManager.ProgressReporter() {
+                            @Override
+                            public void onProgress(int percent, long written, long total) {
+                                triggerJsEvent("if (window.Updates && Updates._onProgress) {"
+                                        + " Updates._onProgress(" + percent + ", " + written
+                                        + ", " + total + "); }");
+                            }
+
+                            @Override
+                            public void onComplete() {
+                                triggerJsEvent("if (window.Updates && Updates._onComplete) {"
+                                        + " Updates._onComplete(); }");
+                            }
+
+                            @Override
+                            public void onError(String message) {
+                                triggerJsEvent("if (window.Updates && Updates._onError) {"
+                                        + " Updates._onError(" + jsonQuote(message) + "); }");
+                            }
+                        });
+            }
+
+            /** True when the app may already hand an APK to the installer. */
+            @JavascriptInterface
+            public boolean canInstallUpdates() {
+                return UpdateManager.canRequestInstall(MainActivity.this);
+            }
+
+            /** Open the "allow installs from this source" settings screen. */
+            @JavascriptInterface
+            public void openInstallPermissionSettings() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        UpdateManager.openInstallPermissionSettings(MainActivity.this);
+                    }
+                });
+            }
         }, "AndroidMediaSession");
     }
 
@@ -465,6 +595,49 @@ public class MainActivity extends BridgeActivity {
             lastNotification = buildNotification(true);
         }
         svc.promoteToForeground(lastNotification);
+    }
+
+    /** The installed build's versionCode, across API levels. */
+    long installedVersionCode() {
+        try {
+            android.content.pm.PackageInfo pi =
+                    getPackageManager().getPackageInfo(getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * JSON-quote a string for injection into evaluated JS.
+     *
+     * Update errors can carry arbitrary text from an exception message, so it
+     * must be escaped rather than concatenated: an unescaped quote or newline
+     * would break the injected statement.
+     */
+    static String jsonQuote(String s) {
+        if (s == null) return "null";
+        StringBuilder sb = new StringBuilder("\"");
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    // U+2028/U+2029 are line terminators in JavaScript
+                    // though not in JSON, so they need escaping too.
+                    if (c < 0x20 || c == ' ' || c == ' ') {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        return sb.append('"').toString();
     }
 
     public void triggerJsEvent(final String jsCode) {

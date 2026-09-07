@@ -1,10 +1,37 @@
-// Image Pre-loading Cache
+// Image pre-loading cache.
+//
+// Bounded: this holds live Image objects, each pinning decoded bitmap memory.
+// It used to grow for the whole session, so scrolling through a few hundred
+// search results and letting radio run for an evening steadily inflated the
+// WebView's heap until Android killed it. Oldest entries are evicted first —
+// artwork for the current and adjacent tracks is always the most recent.
 const _artCache = new Map();
+const ART_CACHE_MAX = 120;
+
 function preloadImage(url) {
-    if (!url || _artCache.has(url)) return;
+    if (!url) return;
+    if (_artCache.has(url)) {
+        // Refresh recency so what is on screen is never the next thing evicted.
+        const existing = _artCache.get(url);
+        _artCache.delete(url);
+        _artCache.set(url, existing);
+        return;
+    }
     const img = new Image();
     img.src = url;
     _artCache.set(url, img);
+    pruneArtCache();
+}
+
+function pruneArtCache() {
+    while (_artCache.size > ART_CACHE_MAX) {
+        const oldest = _artCache.keys().next().value;
+        const img = _artCache.get(oldest);
+        _artCache.delete(oldest);
+        // Dropping the src lets the decoder release the bitmap immediately
+        // rather than waiting for the Image object to be collected.
+        try { if (img) img.src = ''; } catch (e) {}
+    }
 }
 
 function normalizeSongTitle(title) {

@@ -7,7 +7,8 @@ const ICONS = {
     x: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
     download: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
     downloadCheck: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#1DB954" stroke-width="2.5"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="20 6 9 17 4 12"/></svg>',
-    trash: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>'
+    trash: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>',
+    share: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>'
 };
 
 async function handleTrackDownloadClick(track, btnEl) {
@@ -55,6 +56,33 @@ async function handleTrackDownloadClick(track, btnEl) {
 }
 
 var FALLBACK_IMG = window.FALLBACK_IMG || "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%231e1b4b'/><circle cx='100' cy='100' r='75' fill='%230f172a'/><circle cx='100' cy='100' r='55' fill='none' stroke='%23334155' stroke-width='3'/><circle cx='100' cy='100' r='35' fill='none' stroke='%23475569' stroke-width='2'/><circle cx='100' cy='100' r='20' fill='%237c3aed'/><circle cx='100' cy='100' r='6' fill='%23ffffff'/></svg>";
+
+/**
+ * "1 song" / "2 songs".
+ *
+ * Counts were interpolated as `${n} songs` everywhere, so a library with one
+ * liked track read "1 songs" on the home card, the Liked page hero and every
+ * playlist row.
+ */
+function pluralize(count, singular, plural) {
+    const n = Number(count) || 0;
+    return `${n} ${n === 1 ? singular : (plural || singular + 's')}`;
+}
+
+/**
+ * Standard failure panel with a retry action.
+ *
+ * Pages used to render whatever error string the backend produced, which
+ * meant users occasionally saw exception text. This gives one honest message
+ * plus a way out, and callers log the underlying error to the console.
+ */
+function renderErrorState(title, detail, retryJs) {
+    return `<div class="empty-state">
+        <h3>${escapeHtml(title)}</h3>
+        <p>${escapeHtml(detail || '')}</p>
+        ${retryJs ? `<button class="action-btn" style="margin-top:1rem" onclick="${escapeAttr(retryJs)}">Try again</button>` : ''}
+    </div>`;
+}
 
 function getTrackThumbnail(t) {
     if (!t) return FALLBACK_IMG;
@@ -219,14 +247,24 @@ function prefetchStreams(ids) {
     } catch (e) {}
 }
 
+// Both coerce their input. They are called with values straight off API
+// responses, where a field can be null, a number, or missing entirely — and
+// escapeAttr in particular used to throw on anything that wasn't a string,
+// which aborted the whole render and left a blank page.
 function escapeHtml(str) {
     const div = document.createElement('div');
-    div.textContent = str;
+    div.textContent = (str === null || str === undefined) ? '' : String(str);
     return div.innerHTML;
 }
 
 function escapeAttr(str) {
-    return str.replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/'/g, '&#39;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
 }
 
 // ===== HOME PAGE =====
@@ -243,7 +281,7 @@ function renderHomePage(container) {
         if (Store.likedSongs.length > 0) {
             html += `<a class="quick-card liked-card" href="#/liked">
                 <div class="quick-card-icon">${ICONS.heartFilled}</div>
-                <div class="quick-card-text"><span>Liked Songs</span><small>${Store.likedSongs.length} songs</small></div>
+                <div class="quick-card-text"><span>Liked Songs</span><small>${pluralize(Store.likedSongs.length, 'song')}</small></div>
             </a>`;
         }
         Store.playlists.forEach(pl => {
@@ -253,7 +291,7 @@ function renderHomePage(container) {
             const coverContent = pl.coverImage ? '' : ICONS.music;
             html += `<a class="quick-card playlist-card" href="#/playlist/${pl.id}">
                 <div class="quick-card-icon" style="${coverBg}">${coverContent}</div>
-                <div class="quick-card-text"><span>${escapeHtml(pl.name)}</span><small>${pl.tracks.length} songs</small></div>
+                <div class="quick-card-text"><span>${escapeHtml(pl.name)}</span><small>${pluralize(pl.tracks.length, 'song')}</small></div>
             </a>`;
         });
         html += '</div>';
@@ -410,14 +448,184 @@ function handleSearchPageSubmit() {
     const input = document.getElementById('search-page-input');
     const q = input ? input.value.trim() : '';
     if (!q) return;
-    const activeType = window.location.hash.includes('type=artists') ? 'artists' : 'songs';
-    navigate(`/search?q=${encodeURIComponent(q)}&type=${activeType}`);
+
+    // Run the query directly rather than navigating.
+    //
+    // navigate() re-enters renderSearchPage(), which deliberately does nothing
+    // while the search box has focus (that guard is what stops the field being
+    // rebuilt mid-word). So submitting before the typing debounce had fired
+    // would change the URL and then render nothing, leaving the previous
+    // query's results on screen. Flushing the pending search does what the
+    // user actually asked for.
+    _debouncedSearchPageSearch.cancel();
+    // Dismiss the keyboard, matching the platform convention for a search
+    // field's action key, and give the results the full screen.
+    if (input) input.blur();
+    runSearchPageQuery();
 }
+
+// Live search on the search page.
+//
+// This deliberately does NOT call navigate(). Navigating re-runs
+// renderSearchPage(), which rebuilds the whole container including the input
+// itself — so on Android the field was destroyed and recreated mid-word,
+// dropping focus, dismissing the keyboard and losing the caret position. The
+// results container is updated in place instead and the URL is corrected with
+// replaceState, so the address stays shareable and the Back button still
+// leaves the search page in one step instead of walking back through every
+// keystroke.
+const _debouncedSearchPageSearch = debounce(() => runSearchPageQuery(), SEARCH_DEBOUNCE_MS);
 
 function handleSearchPageInput(e) {
     const val = e.target.value;
     const clearBtn = document.getElementById('search-page-clear-btn');
     if (clearBtn) clearBtn.classList.toggle('show', val.length > 0);
+
+    const q = val.trim();
+    if (q.length < 2) {
+        _debouncedSearchPageSearch.cancel();
+        SearchAPI.cancel('page');
+        if (q.length === 0) {
+            const resultsEl = document.getElementById('search-results');
+            if (resultsEl) {
+                resultsEl.innerHTML = '<div class="empty-state"><h3>Search for music</h3><p>Find songs, artists, and more</p></div>';
+            }
+            _syncSearchUrl('');
+        }
+        return;
+    }
+
+    const type = _currentSearchType();
+    const cached = SearchAPI.getCached(q, type);
+    if (cached) {
+        _debouncedSearchPageSearch.cancel();
+        _syncSearchUrl(q);
+        displaySearchPageResults(cached, type);
+        return;
+    }
+
+    _debouncedSearchPageSearch();
+}
+
+function _currentSearchType() {
+    return window.location.hash.includes('type=artists') ? 'artists' : 'songs';
+}
+
+/** Keep the URL in step with the box without triggering a re-render. */
+function _syncSearchUrl(query) {
+    const type = _currentSearchType();
+    const target = query
+        ? `#/search?q=${encodeURIComponent(query)}&type=${type}`
+        : `#/search?type=${type}`;
+    if (window.location.hash === target) return;
+    try {
+        // replaceState, not pushState: otherwise every refinement of the query
+        // becomes its own history entry and Back has to be pressed once per
+        // letter typed.
+        history.replaceState(history.state, '', target);
+        if (typeof Router !== 'undefined') Router.currentRoute = target.slice(1);
+    } catch (e) {
+        // Some WebView configurations reject replaceState on file:// origins.
+        // The search still works; only the URL falls out of sync.
+    }
+}
+
+async function runSearchPageQuery() {
+    const input = document.getElementById('search-page-input');
+    const resultsEl = document.getElementById('search-results');
+    if (!input || !resultsEl) return;
+
+    const query = input.value.trim();
+    if (!query) {
+        resultsEl.innerHTML = '<div class="empty-state"><h3>Search for music</h3><p>Find songs, artists, and more</p></div>';
+        return;
+    }
+
+    const type = _currentSearchType();
+    _syncSearchUrl(query);
+
+    if (!resultsEl.querySelector('.track-list, .card-grid')) {
+        resultsEl.innerHTML = '<div class="page-loader"><div class="spinner"></div></div>';
+    } else {
+        resultsEl.classList.add('results-refreshing');
+    }
+
+    try {
+        const results = await SearchAPI.search(query, type, 'page');
+        if (results === null) return;   // superseded by a newer query
+        displaySearchPageResults(results, type);
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        resultsEl.innerHTML = '<div class="empty-state"><h3>Search failed</h3><p>Check your connection and try again</p></div>';
+    } finally {
+        resultsEl.classList.remove('results-refreshing');
+    }
+}
+
+function displaySearchPageResults(results, type) {
+    const resultsEl = document.getElementById('search-results');
+    if (!resultsEl) return;
+
+    // The router's scroll reset only runs on a real navigation, and live
+    // search updates the list without one. Without this, refining a query
+    // while scrolled down leaves you looking at the middle (or past the end)
+    // of a completely different result set.
+    const main = document.querySelector('.main-content');
+    if (main && main.scrollTop > 0) main.scrollTop = 0;
+
+    if (type === 'artists') {
+        if (!results || !results.length) {
+            resultsEl.innerHTML = '<div class="empty-state"><h3>No artists found</h3><p>Try a different spelling</p></div>';
+            return;
+        }
+        let grid = '<div class="card-grid">';
+        results.forEach(a => {
+            rememberArtistName(a.id, a.name);
+            grid += `<div class="artist-card" onclick="navigate('/artist/${encodeURIComponent(a.id)}')">
+                <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" loading="lazy">
+                <div class="artist-card-name">${escapeHtml(a.name)}</div>
+                <div class="artist-card-type">Artist</div>
+            </div>`;
+        });
+        grid += '</div>';
+        resultsEl.innerHTML = grid;
+    } else {
+        if (!results || !results.length) {
+            resultsEl.innerHTML = '<div class="empty-state"><h3>No songs found</h3><p>Try a different spelling</p></div>';
+            return;
+        }
+        renderTrackList(results, resultsEl, { singleTrackQueue: true, hideDownload: true });
+    }
+}
+
+/** Reflect the selected tab in both the visual state and the a11y state. */
+function _markSearchTabs(type) {
+    document.querySelectorAll('.chip-tabs .chip[data-search-type]').forEach(chip => {
+        const selected = chip.getAttribute('data-search-type') === type;
+        chip.classList.toggle('active', selected);
+        // aria-selected has to move with the class, or a screen reader keeps
+        // announcing the previously selected tab.
+        chip.setAttribute('aria-selected', String(selected));
+    });
+}
+
+/** Switch the Songs/Artists tab without rebuilding the page or losing focus. */
+function switchSearchPageType(type) {
+    const input = document.getElementById('search-page-input');
+    const query = input ? input.value.trim() : '';
+    _markSearchTabs(type);
+    // Rewrite the URL first so _currentSearchType() reads the new tab.
+    const target = query
+        ? `#/search?q=${encodeURIComponent(query)}&type=${type}`
+        : `#/search?type=${type}`;
+    try {
+        history.replaceState(history.state, '', target);
+        if (typeof Router !== 'undefined') Router.currentRoute = target.slice(1);
+    } catch (e) {}
+
+    if (!query) return;
+    _debouncedSearchPageSearch.cancel();
+    runSearchPageQuery();
 }
 
 function clearSearchPageInput() {
@@ -434,96 +642,79 @@ function renderSearchPage(container, path) {
     const query = params.get('q') || '';
     const type = params.get('type') || 'songs';
     const isCategory = params.get('category') === 'true';
-    
+    const effectiveQuery = isCategory ? '' : query;
+
+    // If the search page is already up and the user is typing in it, do not
+    // rebuild the DOM around them. Router.render() fires for the replaceState
+    // URL updates the live search makes, and rebuilding here is exactly what
+    // used to steal focus and dismiss the keyboard mid-word.
+    const existingInput = document.getElementById('search-page-input');
+    if (existingInput && document.activeElement === existingInput) {
+        _markSearchTabs(type);
+        return;
+    }
+
     let html = '<div class="animate-fade-up">';
-    
+
     // Search page bar (prominently rendered on all devices)
     html += `<div class="search-page-bar">
         <form onsubmit="event.preventDefault(); handleSearchPageSubmit();">
             <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-            <input id="search-page-input" type="text" value="${escapeHtml(isCategory ? '' : query)}" placeholder="Search songs, artists..." autocomplete="off" oninput="handleSearchPageInput(event)">
-            <button id="search-page-clear-btn" type="button" class="search-page-clear-btn ${query ? 'show' : ''}" onclick="clearSearchPageInput()">✕</button>
+            <input id="search-page-input" type="text" value="${escapeAttr(effectiveQuery)}" placeholder="Search songs, artists..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" oninput="handleSearchPageInput(event)">
+            <button id="search-page-clear-btn" type="button" class="search-page-clear-btn ${effectiveQuery ? 'show' : ''}" onclick="clearSearchPageInput()" aria-label="Clear search">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
         </form>
     </div>`;
-    
+
     if (isCategory) {
         html += `<h1 style="margin: 0.5rem 0 1.2rem 0; font-size: 2rem; font-weight: 700; color: var(--text-primary);">${escapeHtml(query)}</h1>`;
     }
-    
-    // Tabs
-    html += '<div class="chip-tabs">';
-    html += `<button class="chip ${type === 'songs' ? 'active' : ''}" onclick="navigate('/search?q=${encodeURIComponent(document.getElementById('search-page-input')?.value || query)}&type=songs${isCategory ? '&category=true' : ''}')">Songs</button>`;
-    html += `<button class="chip ${type === 'artists' ? 'active' : ''}" onclick="navigate('/search?q=${encodeURIComponent(document.getElementById('search-page-input')?.value || query)}&type=artists${isCategory ? '&category=true' : ''}')">Artists</button>`;
+
+    // Tabs. These switch in place rather than navigating, so the keyboard and
+    // the caret survive a tab change.
+    html += '<div class="chip-tabs" role="tablist">';
+    html += `<button class="chip ${type === 'songs' ? 'active' : ''}" data-search-type="songs" role="tab" aria-selected="${type === 'songs'}" onclick="switchSearchPageType('songs')">Songs</button>`;
+    html += `<button class="chip ${type === 'artists' ? 'active' : ''}" data-search-type="artists" role="tab" aria-selected="${type === 'artists'}" onclick="switchSearchPageType('artists')">Artists</button>`;
     html += '</div>';
-    
+
     html += '<div id="search-results"></div>';
     html += '</div>';
     container.innerHTML = html;
 
-    
-    // Sync search input
+    // Sync the other search inputs so all three surfaces agree.
     const searchInput = document.getElementById('search-input');
-    if (searchInput) {
-        searchInput.value = isCategory ? '' : query;
-    }
-    
-    // Sync global floating search input
+    if (searchInput) searchInput.value = effectiveQuery;
+
     const floatingSearchInput = document.getElementById('floating-search-input');
     if (floatingSearchInput) {
-        floatingSearchInput.value = isCategory ? '' : query;
+        floatingSearchInput.value = effectiveQuery;
         const clearBtn = document.getElementById('floating-search-clear-btn');
-        if (clearBtn) {
-            clearBtn.classList.toggle('show', floatingSearchInput.value.length > 0);
-        }
+        if (clearBtn) clearBtn.classList.toggle('show', floatingSearchInput.value.length > 0);
     }
-    
+
+    const resultsEl = document.getElementById('search-results');
     if (!query) {
-        document.getElementById('search-results').innerHTML = '<div class="empty-state"><h3>Search for music</h3><p>Find songs, artists, and more</p></div>';
+        resultsEl.innerHTML = '<div class="empty-state"><h3>Search for music</h3><p>Find songs, artists, and more</p></div>';
         return;
     }
-    
-    window._searchCache = window._searchCache || new Map();
-    const cacheKey = `${type}:${query.toLowerCase().trim()}`;
-    const resultsEl = document.getElementById('search-results');
 
-    const displaySearchResults = (results) => {
-        if (!resultsEl) return;
-        if (type === 'artists') {
-            if (!results || !results.length) {
-                resultsEl.innerHTML = '<div class="empty-state"><h3>No artists found</h3></div>';
-                return;
-            }
-            let grid = '<div class="card-grid">';
-            results.forEach(a => {
-                rememberArtistName(a.id, a.name);
-                grid += `<div class="artist-card" onclick="navigate('/artist/${encodeURIComponent(a.id)}')">
-                    <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" loading="lazy">
-                    <div class="artist-card-name">${escapeHtml(a.name)}</div>
-                    <div class="artist-card-type">Artist</div>
-                </div>`;
-            });
-            grid += '</div>';
-            resultsEl.innerHTML = grid;
-        } else {
-            renderTrackList(results, resultsEl, { singleTrackQueue: true, hideDownload: true });
-        }
-    };
-
-    if (window._searchCache.has(cacheKey)) {
-        displaySearchResults(window._searchCache.get(cacheKey));
+    const cached = SearchAPI.getCached(query, type);
+    if (cached) {
+        displaySearchPageResults(cached, type);
         return;
     }
 
     resultsEl.innerHTML = '<div class="page-loader"><div class="spinner"></div></div>';
-    
-    fetchWithRetry(getApiUrl(`/api/search?q=${encodeURIComponent(query)}&type=${type}`))
-        .then(r => r.json())
+    SearchAPI.search(query, type, 'page')
         .then(results => {
-            window._searchCache.set(cacheKey, results);
-            displaySearchResults(results);
-        }).catch(() => {
-            if (!window._searchCache.has(cacheKey) && resultsEl) {
-                resultsEl.innerHTML = '<div class="empty-state"><h3>Search failed</h3></div>';
+            if (results === null) return;
+            displaySearchPageResults(results, type);
+        })
+        .catch(err => {
+            if (err && err.name === 'AbortError') return;
+            if (resultsEl) {
+                resultsEl.innerHTML = '<div class="empty-state"><h3>Search failed</h3><p>Check your connection and try again</p></div>';
             }
         });
 }
@@ -565,7 +756,7 @@ function renderLibraryPage(container) {
             html += `<div class="album-card" onclick="navigate('/playlist/${pl.id}')" style="position:relative">
                 <div class="playlist-card-cover" style="${coverBg}">${coverContent}</div>
                 <div class="album-card-name">${escapeHtml(pl.name)}</div>
-                <div class="album-card-type">${pl.tracks.length} songs</div>
+                <div class="album-card-type">${pluralize(pl.tracks.length, 'song')}</div>
             </div>`;
         });
         html += '</div>';
@@ -586,7 +777,7 @@ function renderDownloadedPage(container) {
         </div>
         <div class="hero-info">
             <h1 style="margin:0.25rem 0;font-size:2.2rem;font-weight:800">Downloaded Songs</h1>
-            <p class="hero-meta" style="margin:0;opacity:0.9">${Store.downloadedTracks.length} songs</p>
+            <p class="hero-meta" style="margin:0;opacity:0.9">${pluralize(Store.downloadedTracks.length, 'song')}</p>
         </div>
     </div>`;
     
@@ -626,7 +817,7 @@ function renderLikedPage(container) {
         </div>
         <div class="hero-info">
             <h1>Liked Songs</h1>
-            <p class="hero-meta">${Store.likedSongs.length} songs</p>
+            <p class="hero-meta">${pluralize(Store.likedSongs.length, 'song')}</p>
         </div>
     </div>`;
     
@@ -675,7 +866,7 @@ function renderPlaylistPage(container, id) {
         <div class="hero-info" style="z-index:1">
             <div class="hero-type">Playlist</div>
             <h1>${escapeHtml(pl.name)}</h1>
-            <p class="hero-meta">${pl.tracks.length} songs</p>
+            <p class="hero-meta">${pluralize(pl.tracks.length, 'song')}</p>
         </div>
     </div>`;
     
@@ -750,7 +941,14 @@ function renderArtistPage(container, id) {
     const displayArtist = (artist) => {
         if (!container) return;
         if (artist.error) {
-            container.innerHTML = `<div class="empty-state"><h3>${escapeHtml(artist.error)}</h3></div>`;
+            // The raw backend error used to be printed straight into the page,
+            // so users saw things like a connection-pool exception string. Log
+            // it for diagnostics and show something they can act on.
+            console.warn('Artist load failed:', artist.error);
+            container.innerHTML = renderErrorState(
+                "Couldn't load this artist",
+                'They may not have a YouTube Music page, or the connection dropped.',
+                `Router.render(${JSON.stringify('/artist/' + encodeURIComponent(id))})`);
             return;
         }
         
@@ -766,7 +964,7 @@ function renderArtistPage(container, id) {
                 <div class="artist-hero-text">
                     <div class="hero-type">Artist</div>
                     <h1 class="artist-hero-name">${escapeHtml(artist.name || '')}</h1>
-                    ${artist.songs ? `<div class="artist-hero-meta">${artist.songs.length} top songs</div>` : ''}
+                    ${artist.songs ? `<div class="artist-hero-meta">${pluralize(artist.songs.length, 'top song')}</div>` : ''}
                 </div>
             </div>
         </div>`;
@@ -841,8 +1039,14 @@ function renderArtistPage(container, id) {
             window._artistCache.set(cacheKey, artist);
             displayArtist(artist);
         }).catch(e => {
+            // e.message went straight into innerHTML unescaped here, so any
+            // markup in an error string would have been parsed as HTML.
+            console.warn('Artist request failed:', e);
             if (!window._artistCache.has(cacheKey) && container) {
-                container.innerHTML = `<div class="empty-state"><h3>Failed to load artist</h3><p>${e.message}</p></div>`;
+                container.innerHTML = renderErrorState(
+                    "Couldn't load this artist",
+                    'Check your connection and try again.',
+                    `Router.render(${JSON.stringify('/artist/' + encodeURIComponent(id))})`);
             }
         });
 }
@@ -855,7 +1059,11 @@ function renderAlbumPage(container, id) {
         .then(r => r.json())
         .then(album => {
             if (album.error) {
-                container.innerHTML = `<div class="empty-state"><h3>${escapeHtml(album.error)}</h3></div>`;
+                console.warn('Album load failed:', album.error);
+                container.innerHTML = renderErrorState(
+                    "Couldn't load this album",
+                    'It may no longer be available, or the connection dropped.',
+                    `Router.render(${JSON.stringify('/album/' + encodeURIComponent(id))})`);
                 return;
             }
             
@@ -870,7 +1078,7 @@ function renderAlbumPage(container, id) {
                     <p class="hero-meta">
                         ${album.artist?.name ? `<a href="#/artist/${encodeURIComponent(album.artist.artistId || album.artist.name || '')}">${escapeHtml(album.artist.name)}</a>` : ''}
                         ${album.year ? ` • ${album.year}` : ''}
-                        ${album.songs ? ` • ${album.songs.length} songs` : ''}
+                        ${album.songs ? ` • ${pluralize(album.songs.length, 'song')}` : ''}
                     </p>
                 </div>
             </div>`;
@@ -890,7 +1098,11 @@ function renderAlbumPage(container, id) {
                 renderTrackList(album.songs, document.getElementById('album-tracks'), { showIndex: true });
             }
         }).catch(e => {
-            container.innerHTML = `<div class="empty-state"><h3>Failed to load album</h3><p>${e.message}</p></div>`;
+            console.warn('Album request failed:', e);
+            container.innerHTML = renderErrorState(
+                "Couldn't load this album",
+                'Check your connection and try again.',
+                `Router.render(${JSON.stringify('/album/' + encodeURIComponent(id))})`);
         });
 }
 
@@ -937,6 +1149,14 @@ function renderSettingsPage(container) {
             <div class="settings-menu-info">
                 <div class="settings-menu-title">Server & API URL</div>
                 <div class="settings-menu-desc">Configure Flask backend endpoint.</div>
+            </div>
+        </div>
+
+        <div class="settings-menu-card" onclick="openStorageCacheModal()">
+            <div class="settings-menu-icon">💾</div>
+            <div class="settings-menu-info">
+                <div class="settings-menu-title">Storage &amp; Cache</div>
+                <div class="settings-menu-desc">See what's cached, and free up space instantly.</div>
             </div>
         </div>
 
