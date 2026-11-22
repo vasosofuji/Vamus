@@ -16,7 +16,8 @@ function getApiUrl(path) {
     if (path.startsWith('http://') || path.startsWith('https://')) return path;
 
     if (isAndroidApp()) {
-        const customBase = localStorage.getItem('apiServerUrl') || 'http://127.0.0.1:5000';
+        const rawBase = (localStorage.getItem('apiServerUrl') || '').trim();
+        const customBase = /^https?:\/\/[^\s]+$/i.test(rawBase) ? rawBase : 'http://127.0.0.1:5000';
         return customBase.replace(/\/$/, '') + (path.startsWith('/') ? path : '/' + path);
     }
     return path;
@@ -462,20 +463,40 @@ const Store = {
         }, 1000);
     },
 
-    // Save to localStorage + persistent backend file
-    save() {
-        try { localStorage.setItem('likedSongs', JSON.stringify(this.likedSongs)); } catch(e) { console.error('Error saving likedSongs', e); }
-        try { localStorage.setItem('playlists', JSON.stringify(this.playlists)); } catch(e) { console.error('Error saving playlists', e); }
-        try { localStorage.setItem('recentlyPlayed', JSON.stringify(this.recentlyPlayed)); } catch(e) { console.error('Error saving recentlyPlayed', e); }
-        try { localStorage.setItem('downloadedTracks', JSON.stringify(this.downloadedTracks)); } catch(e) { console.error('Error saving downloadedTracks', e); }
-        try { localStorage.setItem('crossfadeEnabled', String(this.crossfadeEnabled)); } catch(e) {}
-        try { localStorage.setItem('crossfadeDuration', String(this.crossfadeDuration)); } catch(e) {}
-        try { localStorage.setItem('autoplayEnabled', String(this.autoplayEnabled)); } catch(e) {}
-        try { localStorage.setItem('shuffle', String(this.shuffle)); } catch(e) {}
-        try { localStorage.setItem('repeat', String(this.repeat)); } catch(e) {}
-        try { localStorage.setItem('developerOptionsEnabled', String(this.developerOptionsEnabled)); } catch(e) {}
-        try { localStorage.setItem('vamus_theme_config', JSON.stringify(this.theme)); } catch(e) { console.error('Error saving vamus_theme_config', e); }
+    // Save to localStorage + persistent backend file.
+    // Optional `scope` limits synchronous localStorage serialization to only
+    // the slice that actually changed (avoids re-stringifying base64 wallpapers
+    // and huge playlist arrays on every track skip).
+    save(scope = null) {
+        const all = !scope;
+        if (all || scope === 'likedSongs') {
+            try { localStorage.setItem('likedSongs', JSON.stringify(this.likedSongs)); } catch(e) { console.error('Error saving likedSongs', e); }
+        }
+        if (all || scope === 'playlists') {
+            try { localStorage.setItem('playlists', JSON.stringify(this.playlists)); } catch(e) { console.error('Error saving playlists', e); }
+        }
+        if (all || scope === 'recentlyPlayed') {
+            try { localStorage.setItem('recentlyPlayed', JSON.stringify(this.recentlyPlayed)); } catch(e) { console.error('Error saving recentlyPlayed', e); }
+        }
+        if (all || scope === 'downloadedTracks') {
+            try { localStorage.setItem('downloadedTracks', JSON.stringify(this.downloadedTracks)); } catch(e) { console.error('Error saving downloadedTracks', e); }
+        }
+        if (all || scope === 'settings') {
+            try { localStorage.setItem('crossfadeEnabled', String(this.crossfadeEnabled)); } catch(e) {}
+            try { localStorage.setItem('crossfadeDuration', String(this.crossfadeDuration)); } catch(e) {}
+            try { localStorage.setItem('autoplayEnabled', String(this.autoplayEnabled)); } catch(e) {}
+            try { localStorage.setItem('shuffle', String(this.shuffle)); } catch(e) {}
+            try { localStorage.setItem('repeat', String(this.repeat)); } catch(e) {}
+            try { localStorage.setItem('developerOptionsEnabled', String(this.developerOptionsEnabled)); } catch(e) {}
+        }
+        if (all || scope === 'theme') {
+            try { localStorage.setItem('vamus_theme_config', JSON.stringify(this.theme)); } catch(e) { console.error('Error saving vamus_theme_config', e); }
+        }
         this._persistToBackend();
+        // Mirror to the other devices, if cloud sync is set up. Debounced
+        // there, and a no-op when it is off or when the change came *from*
+        // a sync in the first place.
+        if (window.CloudSync) CloudSync.schedulePush();
     },
     
     // id lookups for likedSongs / downloadedTracks.
@@ -511,7 +532,7 @@ const Store = {
             if (!track.title) return;
             this.likedSongs = [track, ...this.likedSongs];
         }
-        this.save();
+        this.save('likedSongs');
         this.emit('likedChanged');
         this.emit('playerUpdate');
     },
@@ -520,13 +541,13 @@ const Store = {
     createPlaylist(name) {
         const pl = { id: 'pl_' + Date.now(), name, tracks: [], createdAt: Date.now(), coverImage: '', bannerImage: '', customBgColor: '' };
         this.playlists = [...this.playlists, pl];
-        this.save();
+        this.save('playlists');
         this.emit('playlistsChanged');
         return pl.id;
     },
     deletePlaylist(id) {
         this.playlists = this.playlists.filter(p => p.id !== id);
-        this.save();
+        this.save('playlists');
         this.emit('playlistsChanged');
     },
     addToPlaylist(playlistId, track) {
@@ -535,7 +556,7 @@ const Store = {
             if (p.tracks.some(t => t.id === track.id)) return p;
             return { ...p, tracks: [...p.tracks, track] };
         });
-        this.save();
+        this.save('playlists');
         this.emit('playlistsChanged');
     },
     removeFromPlaylist(playlistId, trackId) {
@@ -543,7 +564,7 @@ const Store = {
             if (p.id !== playlistId) return p;
             return { ...p, tracks: p.tracks.filter(t => t.id !== trackId) };
         });
-        this.save();
+        this.save('playlists');
         this.emit('playlistsChanged');
     },
     updatePlaylistCustomization(playlistId, customData) {
@@ -551,7 +572,7 @@ const Store = {
             if (p.id !== playlistId) return p;
             return { ...p, ...customData };
         });
-        this.save();
+        this.save('playlists');
         this.emit('playlistsChanged');
     },
     
@@ -650,8 +671,12 @@ const Store = {
 
     // Recently played
     addToRecent(track) {
-        this.recentlyPlayed = [track, ...this.recentlyPlayed.filter(t => t.id !== track.id)].slice(0, 30);
-        this.save();
+        // playedAt is what lets two devices' histories be merged into one
+        // ordering rather than concatenated; entries saved before it existed
+        // simply sort after those that have it.
+        const stamped = { ...track, playedAt: Date.now() };
+        this.recentlyPlayed = [stamped, ...this.recentlyPlayed.filter(t => t.id !== track.id)].slice(0, 30);
+        this.save('recentlyPlayed');
     },
 };
 

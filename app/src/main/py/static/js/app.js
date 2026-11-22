@@ -16,6 +16,10 @@ document.addEventListener('DOMContentLoaded', () => {
     setup3DTouchMenu();
     makeScrubber('progress-track', 'progress-fill', 'progress-thumb', 'current-time');
     Updates.scheduleAutoCheck();
+    if (window.CloudSync) CloudSync.init();
+    if (window.AndroidMediaSession && typeof window.AndroidMediaSession.setDebugLoggingEnabled === 'function') {
+        window.AndroidMediaSession.setDebugLoggingEnabled(!!Store.developerOptionsEnabled);
+    }
     startHousekeeping();
 
     // Listen for store changes
@@ -32,16 +36,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     Store.on('trackChanged', () => {
-        // Patch the open overlay in place. Calling showMobilePlayer() here
-        // rebuilt its entire innerHTML on every song change, which flashed the
-        // artwork, restarted the entrance animation and re-bound the scrubber
-        // and swipe handlers each time.
-        const overlay = document.getElementById('mobile-player-overlay');
-        if (overlay && overlay.style.display === 'flex') {
-            updateMobilePlayerUI();
-        }
-
-        // Simply update playing state class on track rows in DOM
+        // Player.updatePlayerUI() already patched the open mobile overlay in place.
+        // Just update playing state class on track rows in DOM.
         updateTrackRowsPlayingState();
     });
 });
@@ -57,7 +53,7 @@ function updateSidebarPlaylists() {
     
     list.innerHTML = Store.playlists.map(pl => {
         const isActive = Router.currentRoute === `/playlist/${pl.id}`;
-        return `<div class="playlist-item ${isActive ? 'active' : ''}" onclick="navigate('/playlist/${pl.id}')">
+        return `<div class="playlist-item ${isActive ? 'active' : ''}" onclick="navigate('/playlist/${encodeURIComponent(pl.id)}')">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
             <span class="playlist-item-name">${escapeHtml(pl.name)}</span>
         </div>`;
@@ -127,7 +123,7 @@ function setupSearchSuggestions() {
                 return;
             }
             dropdown.innerHTML = suggestions.map(s =>
-                `<div class="suggestion-item" role="option" onmousedown="event.preventDefault(); selectSuggestion('${escapeAttr(s)}')">${escapeHtml(s)}</div>`
+                `<div class="suggestion-item" role="option" data-suggestion="${escapeAttr(s)}" onmousedown="event.preventDefault(); selectSuggestion(this.dataset.suggestion)">${escapeHtml(s)}</div>`
             ).join('');
             dropdown.classList.add('show');
         } catch (err) {
@@ -293,13 +289,19 @@ function updateLyricsHighlight(currentTime) {
         if (currentTime >= window._lyricsData[i].time - 0.15) { activeIdx = i; break; }
     }
     if (activeIdx !== _lastActiveLyricIdx) {
+        if (_lastActiveLyricIdx >= 0) {
+            const prevEl = document.getElementById(`lyric-${_lastActiveLyricIdx}`);
+            if (prevEl) prevEl.classList.remove('active');
+        }
         _lastActiveLyricIdx = activeIdx;
-        document.querySelectorAll('.lyric-line').forEach((el, i) => {
-            el.classList.toggle('active', i === activeIdx);
-        });
-        if (activeIdx >= 0 && !window._userScrollingLyrics) {
+        if (activeIdx >= 0) {
             const el = document.getElementById(`lyric-${activeIdx}`);
-            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            if (el) {
+                el.classList.add('active');
+                if (!window._userScrollingLyrics) {
+                    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+            }
         }
     }
 }
@@ -310,7 +312,7 @@ function setupMobilePlayerExpand() {
     if (!bar) return;
     
     bar.addEventListener('click', (e) => {
-        if (window.innerWidth > 600) return;
+        if (window.innerWidth > 768) return;
         if (e.target.closest('button') || e.target.closest('input')) return;
         showMobilePlayer();
     });
@@ -490,21 +492,44 @@ function setupMobilePlayerSwipe() {
     window.addEventListener('mouseup', onPointerEnd);
 }
 
+function _patchSlideImg(slideEl, url) {
+    if (!slideEl) return;
+    if (!url) {
+        if (slideEl.dataset.artUrl !== '') {
+            slideEl.dataset.artUrl = '';
+            slideEl.innerHTML = '';
+        }
+        return;
+    }
+    if (slideEl.dataset.artUrl === url) return;
+    slideEl.dataset.artUrl = url;
+    let img = slideEl.querySelector('img');
+    if (!img) {
+        img = document.createElement('img');
+        img.onerror = function() { this.onerror = null; this.src = FALLBACK_IMG; };
+        slideEl.innerHTML = '';
+        slideEl.appendChild(img);
+    }
+    img.src = url;
+}
+
 function updateMobilePlayerUI() {
     const overlay = document.getElementById('mobile-player-overlay');
     if (!overlay || overlay.style.display === 'none' || !Store.currentTrack) return;
 
     const track = Store.currentTrack;
+    const artUrl = getTrackThumbnail(track);
+    const safeArtBg = safeCssUrl(artUrl);
     const bgImg = document.getElementById('mobile-player-bg-image');
-    if (bgImg) {
-        bgImg.style.backgroundImage = `url('${getTrackThumbnail(track)}')`;
+    if (bgImg && bgImg.dataset.bgUrl !== safeArtBg) {
+        bgImg.dataset.bgUrl = safeArtBg;
+        bgImg.style.backgroundImage = safeArtBg ? `url('${safeArtBg}')` : '';
     }
 
     // forCarousel: matches what showMobilePlayer() rendered, so the side art
     // doesn't silently swap to the current song once playback passes 3s.
     const prevTrack = _getPrevTrack(true);
     const nextTrack = _getNextTrack();
-    const artUrl = getTrackThumbnail(track);
     const prevArtUrl = prevTrack ? getTrackThumbnail(prevTrack) : '';
     const nextArtUrl = nextTrack ? getTrackThumbnail(nextTrack) : '';
 
@@ -513,32 +538,33 @@ function updateMobilePlayerUI() {
     const slideNext = document.getElementById('art-slide-next');
     const carouselTrack = document.getElementById('mobile-player-carousel-track');
 
-    if (carouselTrack) {
-        carouselTrack.classList.remove('animating');
-        carouselTrack.style.transform = 'translateX(0px)';
+    if (window._lastMobileTrackId !== track.id) {
+        if (carouselTrack) {
+            carouselTrack.classList.remove('animating');
+            carouselTrack.style.transform = 'translateX(0px)';
+        }
+        if (slideCurrent) {
+            slideCurrent.style.transform = 'translateX(0) scale(1)';
+            slideCurrent.style.opacity = '1';
+        }
+        if (slidePrev) {
+            slidePrev.style.transform = 'translateX(-110%) scale(0.88)';
+            slidePrev.style.opacity = '0.5';
+        }
+        if (slideNext) {
+            slideNext.style.transform = 'translateX(110%) scale(0.88)';
+            slideNext.style.opacity = '0.5';
+        }
     }
 
-    if (slideCurrent) {
-        slideCurrent.style.transform = 'translateX(0) scale(1)';
-        slideCurrent.style.opacity = '1';
-        slideCurrent.innerHTML = `<img src="${artUrl}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">`;
-    }
-    if (slidePrev) {
-        slidePrev.style.transform = 'translateX(-110%) scale(0.88)';
-        slidePrev.style.opacity = '0.5';
-        slidePrev.innerHTML = prevArtUrl ? `<img src="${prevArtUrl}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">` : '';
-    }
-    if (slideNext) {
-        slideNext.style.transform = 'translateX(110%) scale(0.88)';
-        slideNext.style.opacity = '0.5';
-        slideNext.innerHTML = nextArtUrl ? `<img src="${nextArtUrl}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">` : '';
-    }
-
+    _patchSlideImg(slideCurrent, artUrl);
+    _patchSlideImg(slidePrev, prevArtUrl);
+    _patchSlideImg(slideNext, nextArtUrl);
 
     const titleEl = document.getElementById('mobile-track-title');
     const artistEl = document.getElementById('mobile-track-artist');
-    if (titleEl) titleEl.textContent = track.title || '';
-    if (artistEl) artistEl.textContent = track.channel?.name || '';
+    if (titleEl && titleEl.textContent !== (track.title || '')) titleEl.textContent = track.title || '';
+    if (artistEl && artistEl.textContent !== (track.channel?.name || '')) artistEl.textContent = track.channel?.name || '';
 
     const infoWrapper = document.getElementById('mobile-track-info-wrapper');
     if (infoWrapper && window._lastMobileTrackId !== track.id) {
@@ -570,29 +596,38 @@ function updateMobilePlayerUI() {
 
 function closeMobilePlayer() {
     const overlay = document.getElementById('mobile-player-overlay');
-    if (overlay) overlay.style.display = 'none';
+    if (!overlay || overlay.style.display === 'none') return;
+
+    // Smooth slide-down exit transition before hiding
+    clearTimeout(window._mobilePlayerCloseTimer);
+    overlay.classList.add('closing');
     document.body.classList.remove('mobile-player-open');
     const bottomNav = document.getElementById('bottom-nav');
     if (bottomNav) {
         const isSettings = typeof Router !== 'undefined' && (Router.currentRoute === '/settings' || Router.currentRoute.startsWith('/settings'));
-        if (isSettings) {
-            bottomNav.style.display = 'none';
-        } else {
-            bottomNav.style.display = '';
-        }
+        bottomNav.style.display = isSettings ? 'none' : '';
     }
     const playerBar = document.getElementById('player-bar');
     const app = document.getElementById('app');
     if (playerBar && Store.currentTrack) {
-        playerBar.style.display = '';
-        if (app) app.classList.add('has-player');
-        document.body.classList.add('has-player');
+        const isSettings = typeof Router !== 'undefined' && (Router.currentRoute === '/settings' || Router.currentRoute.startsWith('/settings'));
+        if (!isSettings) {
+            playerBar.style.display = '';
+            if (app) app.classList.add('has-player');
+            document.body.classList.add('has-player');
+        }
     }
+    window._mobilePlayerCloseTimer = setTimeout(() => {
+        overlay.classList.remove('closing');
+        overlay.style.display = 'none';
+    }, 220);
 }
 
 function showMobilePlayer() {
     const overlay = document.getElementById('mobile-player-overlay');
     if (!overlay || !Store.currentTrack) return;
+    clearTimeout(window._mobilePlayerCloseTimer);
+    overlay.classList.remove('closing');
     
     document.body.classList.add('mobile-player-open');
     document.body.classList.remove('has-player');
@@ -605,23 +640,23 @@ function showMobilePlayer() {
     const track = Store.currentTrack;
     const isPlaying = Store.isPlaying;
     const liked = Store.isLiked(track.id);
-    // Read through the shared helpers: under native ExoPlayer playback the
-    // hidden <audio> element has no src, so it reported 0:00 / 0:00 for the
-    // first quarter-second every time the player was opened.
     const duration = _currentPlaybackDuration();
     const current = _currentPlaybackTime();
-    const pct = duration > 0 ? Math.min(100, (current / duration) * 100) : 0;
+    const frac = duration > 0 ? Math.max(0, Math.min(1, current / duration)) : 0;
+    const pct = frac * 100;
 
     const prevTrack = _getPrevTrack(true);
     const nextTrack = _getNextTrack();
     const artUrl = getTrackThumbnail(track);
+    const safeArtBg = safeCssUrl(artUrl);
     const prevArtUrl = prevTrack ? getTrackThumbnail(prevTrack) : '';
     const nextArtUrl = nextTrack ? getTrackThumbnail(nextTrack) : '';
+    window._lastMobileTrackId = track.id;
 
     overlay.style.display = 'flex';
     overlay.innerHTML = `
         <div class="mobile-player-bg" id="mobile-player-bg">
-            <div class="mobile-player-bg-image" id="mobile-player-bg-image" style="background-image: url('${artUrl}')"></div>
+            <div class="mobile-player-bg-image" id="mobile-player-bg-image" data-bg-url="${escapeAttr(safeArtBg)}" style="${safeArtBg ? `background-image: url('${escapeAttr(safeArtBg)}')` : ''}"></div>
             <div class="mobile-player-bg-gradient"></div>
         </div>
 
@@ -638,14 +673,14 @@ function showMobilePlayer() {
         <div class="mobile-player-content">
             <div class="mobile-player-art-container" id="mobile-player-art-container">
                 <div class="mobile-player-carousel-track" id="mobile-player-carousel-track">
-                    <div class="mobile-player-art-slide slide-prev" id="art-slide-prev">
-                        ${prevArtUrl ? `<img src="${prevArtUrl}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">` : ''}
+                    <div class="mobile-player-art-slide slide-prev" id="art-slide-prev" data-art-url="${escapeAttr(prevArtUrl)}">
+                        ${prevArtUrl ? `<img src="${escapeAttr(prevArtUrl)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">` : ''}
                     </div>
-                    <div class="mobile-player-art-slide slide-current" id="art-slide-current">
-                        <img src="${artUrl}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">
+                    <div class="mobile-player-art-slide slide-current" id="art-slide-current" data-art-url="${escapeAttr(artUrl)}">
+                        <img src="${escapeAttr(artUrl)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">
                     </div>
-                    <div class="mobile-player-art-slide slide-next" id="art-slide-next">
-                        ${nextArtUrl ? `<img src="${nextArtUrl}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">` : ''}
+                    <div class="mobile-player-art-slide slide-next" id="art-slide-next" data-art-url="${escapeAttr(nextArtUrl)}">
+                        ${nextArtUrl ? `<img src="${escapeAttr(nextArtUrl)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">` : ''}
                     </div>
                 </div>
             </div>
@@ -655,14 +690,14 @@ function showMobilePlayer() {
                     <h2 id="mobile-track-title">${escapeHtml(track.title || '')}</h2>
                     <p id="mobile-track-artist" class="clickable-artist" onclick="navigateToCurrentArtist(event)">${escapeHtml(track.channel?.name || '')}</p>
                 </div>
-                <button class="btn-icon like-btn ${liked ? 'active' : ''}" id="mobile-like-btn" onclick="toggleLikeCurrent(); updateMobilePlayerUI();">
+                <button class="btn-icon like-btn ${liked ? 'active' : ''}" id="mobile-like-btn" onclick="toggleLikeCurrent()">
                     ${liked ? ICONS.heartFilled : ICONS.heart}
                 </button>
             </div>
             
             <div class="mobile-player-progress">
                 <div class="progress-track" id="mobile-progress-track">
-                    <div class="progress-fill" id="mobile-progress-fill" style="width: ${pct}%"></div>
+                    <div class="progress-fill" id="mobile-progress-fill" style="transform: scaleX(${frac})"></div>
                     <div class="progress-thumb" id="mobile-progress-thumb" style="left: ${pct}%"></div>
                 </div>
                 <div class="mobile-time-labels">
@@ -1298,8 +1333,8 @@ function _visibleQueue() {
 
 function _commitVisibleQueue(list) {
     Store.queue = list;
+    // Store.on('queueChanged') calls renderQueue() — no need to call it twice.
     Store.emit('queueChanged');
-    renderQueue();
     Player._pushNextTrackToNative();
 }
 
@@ -1385,7 +1420,7 @@ function setupFloatingSearchSuggestions() {
                 return;
             }
             dropdown.innerHTML = suggestions.map(s =>
-                `<div class="suggestion-item" role="option" onmousedown="event.preventDefault(); selectFloatingSuggestion('${escapeAttr(s)}')">${escapeHtml(s)}</div>`
+                `<div class="suggestion-item" role="option" data-suggestion="${escapeAttr(s)}" onmousedown="event.preventDefault(); selectFloatingSuggestion(this.dataset.suggestion)">${escapeHtml(s)}</div>`
             ).join('');
             dropdown.classList.add('show');
         } catch (err) {
@@ -1857,8 +1892,9 @@ function renderPopupSearchResults(results, type) {
         let grid = '<div class="card-grid">';
         results.forEach(a => {
             if (typeof rememberArtistName === 'function') rememberArtistName(a.id, a.name);
+            const fallbackAttr = a.thumbnailFallback ? ` data-fallback="${escapeAttr(a.thumbnailFallback)}"` : '';
             grid += `<div class="artist-card" onclick="closePopupSearch(); navigate('/artist/${encodeURIComponent(a.id)}')">
-                <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" loading="lazy">
+                <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}"${fallbackAttr} onerror="handleImgError(this)" loading="lazy" decoding="async" alt="">
                 <div class="artist-card-name">${escapeHtml(a.name)}</div>
                 <div class="artist-card-type">Artist</div>
             </div>`;
@@ -1942,12 +1978,12 @@ function makeScrubber(trackId, fillId, thumbId, currentTextId) {
     const updateUI = (pct) => {
         const fill = document.getElementById(fillId);
         const thumb = document.getElementById(thumbId);
-        if (fill) fill.style.width = (pct * 100) + '%';
+        if (fill) fill.style.transform = `scaleX(${pct})`;
         if (thumb) thumb.style.left = (pct * 100) + '%';
         
         const duration = window.AndroidMediaSession && typeof window.AndroidMediaSession.getDuration === 'function'
             ? window.AndroidMediaSession.getDuration() / 1000
-            : Player.audio.duration || 0;
+            : (Player.audio ? Player.audio.duration : 0) || 0;
             
         const curText = document.getElementById(currentTextId);
         if (curText && duration > 0) {
@@ -1978,11 +2014,18 @@ function makeScrubber(trackId, fillId, thumbId, currentTextId) {
         const pct = getPercent(clientX);
         const duration = window.AndroidMediaSession && typeof window.AndroidMediaSession.getDuration === 'function'
             ? window.AndroidMediaSession.getDuration() / 1000
-            : Player.audio.duration || 0;
+            : (Player.audio ? Player.audio.duration : 0) || 0;
             
         if (duration > 0) {
             Player.seekToTime(pct * duration);
         }
+    };
+
+    const cancel = () => {
+        if (!isDragging) return;
+        isDragging = false;
+        window._isScrubbing = false;
+        track.classList.remove('scrubbing');
     };
     
     // Mouse Events
@@ -2008,13 +2051,16 @@ function makeScrubber(trackId, fillId, thumbId, currentTextId) {
     
     track.addEventListener('touchmove', (e) => {
         if (!isDragging) return;
+        if (e.cancelable) e.preventDefault();
         move(e.touches[0].clientX);
-    }, { passive: true });
+    }, { passive: false });
     
     track.addEventListener('touchend', (e) => {
         if (!isDragging) return;
         end(e.changedTouches[0].clientX);
-    });
+    }, { passive: true });
+
+    track.addEventListener('touchcancel', cancel, { passive: true });
 }
 
 // Like Button Long Press & Add to Playlist Modal
@@ -2113,7 +2159,7 @@ function showAddToPlaylistModal(track) {
             const checkIcon = hasSong 
                 ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>'
                 : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-            playlistsHtml += `<div class="modal-playlist-item" style="display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: rgba(255,255,255,0.05); border-radius: var(--radius-sm); cursor: pointer;" onclick="event.stopPropagation(); toggleSongInPlaylist('${pl.id}', ${escapeAttr(JSON.stringify(track))}, this)">
+            playlistsHtml += `<div class="modal-playlist-item" style="display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: rgba(255,255,255,0.05); border-radius: var(--radius-sm); cursor: pointer;" onclick="event.stopPropagation(); toggleSongInPlaylist(${escapeAttr(JSON.stringify(pl.id))}, ${escapeAttr(JSON.stringify(track))}, this)">
                 <div style="display: flex; flex-direction: column;">
                     <span style="font-weight: 500; font-size: 0.95rem; color: var(--text-primary);">${escapeHtml(pl.name)}</span>
                     <span class="pl-count-sub" style="font-size: 0.8rem; color: var(--text-muted); transition: transform 0.2s ease;">${pluralize(pl.tracks.length, 'song')}</span>
@@ -2132,7 +2178,7 @@ function showAddToPlaylistModal(track) {
     overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width: 340px; width: 90%; text-align: left;">
         <h3 style="margin-top: 0; margin-bottom: 12px;">Add to Playlist</h3>
         <div style="display: flex; align-items: center; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border-color);">
-            <img src="${track.thumbnail || FALLBACK_IMG}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" style="width: 48px; height: 48px; border-radius: var(--radius-xs); object-fit: cover;">
+            <img src="${escapeAttr(getTrackThumbnail(track))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" style="width: 48px; height: 48px; border-radius: var(--radius-xs); object-fit: cover;" alt="">
             <div style="display: flex; flex-direction: column; overflow: hidden; white-space: nowrap;">
                 <span style="font-weight: 600; font-size: 0.95rem; text-overflow: ellipsis; overflow: hidden; color: var(--text-primary);">${escapeHtml(track.title || '')}</span>
                 <span style="font-size: 0.8rem; color: var(--text-muted); text-overflow: ellipsis; overflow: hidden;">${escapeHtml(track.channel?.name || '')}</span>
@@ -2197,9 +2243,6 @@ function handleCreatePlaylistSubmit() {
         const plId = Store.createPlaylist(name);
         closeModal();
         showToast(`Created playlist "${name}"`);
-        if (Router.currentRoute === '/library') {
-            Router.render('/library');
-        }
     } catch(e) {
         console.error('Failed to create playlist:', e);
         showToast('Failed to create playlist');
@@ -2241,9 +2284,6 @@ function createPlaylistAndAddSong(track) {
             showToast(`Created playlist "${name}"`);
         }
         closeModal();
-        if (Router.currentRoute === '/library') {
-            Router.render('/library');
-        }
     } catch(e) {
         console.error('Failed to create playlist:', e);
         showToast('Error creating playlist');
@@ -2335,10 +2375,11 @@ function applyTheme(config) {
     const layer = document.getElementById('app-wallpaper-layer');
     const overlay = document.getElementById('app-wallpaper-overlay');
     if (layer && overlay) {
-        if (theme.wallpaperData) {
+        const safeWallpaper = safeCssUrl(theme.wallpaperData);
+        if (safeWallpaper) {
             document.body.classList.add('has-wallpaper');
             layer.style.display = 'block';
-            layer.style.backgroundImage = `url('${theme.wallpaperData}')`;
+            layer.style.backgroundImage = `url('${safeWallpaper}')`;
             layer.style.filter = `blur(${theme.wallpaperBlur !== undefined ? theme.wallpaperBlur : 0}px)`;
             overlay.style.backgroundColor = `rgba(0, 0, 0, ${(theme.wallpaperOpacity !== undefined ? theme.wallpaperOpacity : 50) / 100})`;
         } else {
@@ -2348,6 +2389,8 @@ function applyTheme(config) {
         }
     }
 }
+
+const _debouncedSaveTheme = debounce(() => Store.save('theme'), 250);
 
 function applyThemePreset(presetKey) {
     const preset = THEME_PRESETS[presetKey];
@@ -2407,36 +2450,37 @@ function updateGlassMode(mode) {
 
 function updateGlassBlur(val) {
     Store.theme.glassBlur = parseInt(val, 10);
-    Store.save();
     applyTheme();
+    _debouncedSaveTheme();
     const label = document.getElementById('glass-blur-label');
     if (label) label.textContent = `${val}px`;
 }
 
 function updateGlassOpacity(val) {
     Store.theme.glassOpacity = parseInt(val, 10);
-    Store.save();
     applyTheme();
+    _debouncedSaveTheme();
     const label = document.getElementById('glass-opacity-label');
     if (label) label.textContent = `${val}%`;
 }
 
 function updateCustomColor(key, hex) {
-    if (!hex) return;
-    Store.theme[key] = hex;
+    const cleanHex = safeCssColor(hex);
+    if (!cleanHex) return;
+    Store.theme[key] = cleanHex;
     Store.theme.preset = 'custom';
-    Store.save();
+    Store.save('theme');
     applyTheme();
 
     const input = document.getElementById(`color-picker-${key}`);
     const hexInput = document.getElementById(`color-hex-${key}`);
     const badge = document.getElementById(`color-badge-${key}`);
-    if (input && !hex.startsWith('rgba') && hex !== 'transparent') input.value = hex;
-    if (hexInput) hexInput.value = hex.toUpperCase();
-    if (badge) badge.style.background = hex;
+    if (input && !cleanHex.startsWith('rgba') && cleanHex !== 'transparent') input.value = cleanHex;
+    if (hexInput) hexInput.value = cleanHex.toUpperCase();
+    if (badge) badge.style.background = cleanHex;
 
     document.querySelectorAll(`.pill-${key}`).forEach(pill => {
-        pill.classList.toggle('active-pill', pill.getAttribute('data-hex') === hex);
+        pill.classList.toggle('active-pill', pill.getAttribute('data-hex') === cleanHex);
     });
 }
 
@@ -2516,16 +2560,16 @@ function removeWallpaper() {
 
 function updateWallpaperBlur(val) {
     Store.theme.wallpaperBlur = parseInt(val, 10);
-    Store.save();
     applyTheme();
+    _debouncedSaveTheme();
     const label = document.getElementById('wallpaper-blur-label');
     if (label) label.textContent = `${val}px`;
 }
 
 function updateWallpaperOpacity(val) {
     Store.theme.wallpaperOpacity = parseInt(val, 10);
-    Store.save();
     applyTheme();
+    _debouncedSaveTheme();
     const label = document.getElementById('wallpaper-opacity-label');
     if (label) label.textContent = `${val}%`;
 }
@@ -2564,7 +2608,7 @@ function openAppearanceModal() {
 
     let colorCardsHtml = '';
     colorItems.forEach(item => {
-        const val = Store.theme[item.key] || '#ffffff';
+        const val = safeCssColor(Store.theme[item.key], '#ffffff');
         const isPickerVal = (!val.startsWith('rgba') && val !== 'transparent') ? val : '#121212';
 
         let pillsHtml = '';
@@ -2573,20 +2617,20 @@ function openAppearanceModal() {
             const pillStyle = pColor === 'transparent' 
                 ? 'background:linear-gradient(135deg, rgba(255,255,255,0.3), rgba(0,0,0,0.5));border:1px dashed #fff;'
                 : `background:${pColor};`;
-            pillsHtml += `<div class="preset-pill pill-${item.key} ${isPillActive ? 'active-pill' : ''}" data-hex="${pColor}" style="${pillStyle}" title="${pColor}" onclick="updateCustomColor('${item.key}', '${pColor}')"></div>`;
+            pillsHtml += `<div class="preset-pill pill-${item.key} ${isPillActive ? 'active-pill' : ''}" data-hex="${escapeAttr(pColor)}" style="${pillStyle}" title="${escapeAttr(pColor)}" onclick="updateCustomColor('${item.key}', '${escapeAttr(pColor)}')"></div>`;
         });
 
         colorCardsHtml += `
             <div class="custom-color-card">
                 <div class="custom-color-card-top">
                     <div class="custom-color-card-title">
-                        <div class="color-preview-badge" id="color-badge-${item.key}" style="background:${val}"></div>
-                        <span>${item.label}</span>
+                        <div class="color-preview-badge" id="color-badge-${item.key}" style="background:${escapeAttr(val)}"></div>
+                        <span>${escapeHtml(item.label)}</span>
                     </div>
                     <div class="custom-color-inputs">
-                        <input type="text" id="color-hex-${item.key}" class="custom-hex-input" value="${val.toUpperCase()}" onchange="updateCustomColor('${item.key}', this.value)">
-                        <button class="color-picker-wheel-btn" title="Open Color Wheel" onclick="openColorWheelModal('${item.key}', '${val}')">
-                            <span class="wheel-center-dot" style="background:${isPickerVal};"></span>
+                        <input type="text" id="color-hex-${item.key}" class="custom-hex-input" value="${escapeAttr(val.toUpperCase())}" onchange="updateCustomColor('${item.key}', this.value)">
+                        <button class="color-picker-wheel-btn" title="Open Color Wheel" onclick="openColorWheelModal('${item.key}', ${escapeAttr(JSON.stringify(val))})">
+                            <span class="wheel-center-dot" style="background:${escapeAttr(isPickerVal)};"></span>
                         </button>
                     </div>
                 </div>
@@ -2799,7 +2843,10 @@ function openDeveloperOptionsModal() {
 
 function toggleDeveloperDebugButton(enabled) {
     Store.developerOptionsEnabled = enabled;
-    Store.save();
+    Store.save('settings');
+    if (window.AndroidMediaSession && typeof window.AndroidMediaSession.setDebugLoggingEnabled === 'function') {
+        window.AndroidMediaSession.setDebugLoggingEnabled(!!enabled);
+    }
     if (window.VamusDebug && typeof window.VamusDebug.updateVisibility === 'function') {
         window.VamusDebug.updateVisibility();
     }
@@ -2861,28 +2908,73 @@ function startHousekeeping(intervalMs = 10 * 60 * 1000) {
 /* =============================================
    In-app updates
    =============================================
-   Vamus ships as a sideloaded APK, so there is no store to push updates. This
-   checks a small JSON manifest in the release repo, and if a newer build
-   exists, downloads it and hands it to Android's package installer. Android
-   itself shows the confirmation prompt and verifies the signature, so an APK
-   signed with a different key is refused rather than installed.
+   Vamus ships outside any store on both platforms, so there is no platform
+   update channel and the app has to look for its own releases.
+
+   The mechanism differs per platform; the UI below does not. Android fetches a
+   JSON manifest and hands the downloaded APK to the system package installer,
+   which shows its own prompt and refuses an APK signed with a different key.
+   Desktop hands off to electron-updater, which reads the latest.yml generated
+   at build time and verifies the installer against the SHA-512 in it. Those
+   checks -- signature on Android, hash on desktop -- are the security
+   boundary; the manifest only ever decides *what* to download.
+
+   Both arrive here as the same three calls and the same four callbacks, so
+   there is one update sheet, one progress bar and one dismissal rule rather
+   than a second copy per platform.
    ============================================= */
 const Updates = {
     _checking: false,
     _downloading: false,
     _latest: null,
+    _readyToRestart: false,
     // Only nag once a day, and never during the first moments of a session.
     CHECK_INTERVAL_MS: 24 * 60 * 60 * 1000,
 
-    available() {
+    /** The Android JS bridge, when running in the APK. */
+    _android() {
         const ams = window.AndroidMediaSession;
-        return !!(ams && typeof ams.checkForUpdate === 'function');
+        return (ams && typeof ams.checkForUpdate === 'function') ? ams : null;
+    },
+
+    /** The Electron preload bridge, when running in the desktop shell. */
+    _desktop() {
+        const vd = window.VamusDesktop;
+        return (vd && vd.updates && typeof vd.updates.checkForUpdate === 'function')
+            ? vd.updates : null;
+    },
+
+    available() {
+        return !!(this._android() || this._desktop());
+    },
+
+    /**
+     * Point the desktop bridge's events at this module. Android calls into
+     * Updates._on* directly from native code and needs no equivalent.
+     */
+    bindDesktop() {
+        const desktop = this._desktop();
+        if (!desktop || this._bound) return;
+        this._bound = true;
+        desktop.subscribe({
+            onCheckResult: (result) => this._onCheckResult(result),
+            onProgress: (p) => this._onProgress(p.percent, p.transferred, p.total),
+            onDownloaded: (info) => this._onDownloaded(info),
+            onError: (message) => this._onError(message),
+        });
     },
 
     /** Fire a check. `manual` surfaces "you're up to date" and errors. */
     check(manual = false) {
-        if (!this.available()) {
-            if (manual) showToast('Updates are only available in the Android app', 'info');
+        const bridge = this._android() || this._desktop();
+        if (!bridge) {
+            if (manual) showToast('Updates are only available in the installed app', 'info');
+            return;
+        }
+        // An update already downloaded and waiting for a restart is not a
+        // reason to go looking for another one.
+        if (this._readyToRestart) {
+            this.showSheet(this._latest || {});
             return;
         }
         if (this._checking) return;
@@ -2890,7 +2982,7 @@ const Updates = {
         this._manual = manual;
         if (manual) showToast('Checking for updates…', 'info');
         try {
-            window.AndroidMediaSession.checkForUpdate();
+            bridge.checkForUpdate();
         } catch (e) {
             this._checking = false;
             if (manual) showToast('Could not check for updates', 'error');
@@ -2933,16 +3025,21 @@ const Updates = {
 
         const size = info.sizeBytes ? ` · ${formatBytes(info.sizeBytes)}` : '';
         const notes = (info.releaseNotes || '').trim();
+        // Once the file is on disk there is nothing left to download, so the
+        // sheet stops advertising a size and asks for the restart instead.
+        const ready = this._readyToRestart;
 
         overlay.style.display = 'flex';
         overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:420px">
-            <h3>⬆️ Update available</h3>
+            <h3>${ready ? '✅ Update ready' : '⬆️ Update available'}</h3>
             <p style="font-size:0.92rem;color:var(--text-primary);margin-top:0.6rem">
-                Vamus ${escapeHtml(info.versionName || '')}${size}
+                Vamus ${escapeHtml(info.versionName || '')}${ready ? '' : size}
             </p>
             ${notes ? `<div style="margin-top:0.8rem;padding:0.75rem;background:rgba(255,255,255,0.04);border-radius:var(--radius-sm);font-size:0.83rem;color:var(--text-secondary);white-space:pre-wrap;max-height:170px;overflow:auto">${escapeHtml(notes)}</div>` : ''}
             <p style="font-size:0.78rem;color:var(--text-muted);margin-top:0.8rem">
-                Your playlists, liked songs and settings are kept.
+                ${ready
+                    ? 'Downloaded. Vamus will restart to finish installing — or it will install on its own the next time you quit.'
+                    : 'Your playlists, liked songs and settings are kept.'}
             </p>
             <div id="update-progress-wrap" style="display:none;margin-top:1rem">
                 <div style="height:6px;background:rgba(255,255,255,0.1);border-radius:3px;overflow:hidden">
@@ -2951,8 +3048,11 @@ const Updates = {
                 <div id="update-progress-label" style="font-size:0.78rem;color:var(--text-secondary);margin-top:6px">Starting…</div>
             </div>
             <div class="modal-actions" id="update-actions" style="margin-top:1.4rem">
-                ${info.mandatory ? '' : '<button class="modal-btn cancel" onclick="Updates.skip()">Later</button>'}
-                <button class="modal-btn create" onclick="Updates.install()">Update now</button>
+                ${this._readyToRestart
+                    ? `<button class="modal-btn cancel" onclick="closeModal()">Later</button>
+                       <button class="modal-btn create" onclick="Updates.restart()">Restart now</button>`
+                    : `${info.mandatory ? '' : '<button class="modal-btn cancel" onclick="Updates.skip()">Later</button>'}
+                       <button class="modal-btn create" onclick="Updates.install()">Update now</button>`}
             </div>
         </div>`;
     },
@@ -2965,31 +3065,56 @@ const Updates = {
     },
 
     install() {
-        if (!this._latest || !this._latest.apkUrl) return;
-        const ams = window.AndroidMediaSession;
-        if (!ams) return;
+        const desktop = this._desktop();
+        const ams = this._android();
+        if (!desktop && !ams) return;
 
         // Android 8+ requires explicit permission to install from this app.
         // Asking up front is clearer than letting the install silently fail
         // after a full download.
-        try {
-            if (typeof ams.canInstallUpdates === 'function' && !ams.canInstallUpdates()) {
-                showToast('Allow Vamus to install apps, then tap Update again', 'info');
-                ams.openInstallPermissionSettings();
-                return;
-            }
-        } catch (e) {}
+        if (ams) {
+            if (!this._latest || !this._latest.apkUrl) return;
+            try {
+                if (typeof ams.canInstallUpdates === 'function' && !ams.canInstallUpdates()) {
+                    showToast('Allow Vamus to install apps, then tap Update again', 'info');
+                    ams.openInstallPermissionSettings();
+                    return;
+                }
+            } catch (e) {}
+        }
 
         this._downloading = true;
+        this._showProgress();
+
+        try {
+            if (ams) {
+                ams.downloadAndInstallUpdate(this._latest.apkUrl);
+            } else {
+                // Desktop downloads and verifies first; the restart is a
+                // separate, explicit step once the file is on disk.
+                desktop.downloadUpdate();
+            }
+        } catch (e) {
+            this._onError('Could not start the download');
+        }
+    },
+
+    _showProgress() {
         const wrap = document.getElementById('update-progress-wrap');
         const actions = document.getElementById('update-actions');
         if (wrap) wrap.style.display = 'block';
         if (actions) actions.style.display = 'none';
+    },
 
+    /** Desktop only: quit into the installer and come back up. */
+    restart() {
+        const desktop = this._desktop();
+        if (!desktop) return;
+        showToast('Restarting to install…', 'info');
         try {
-            ams.downloadAndInstallUpdate(this._latest.apkUrl);
+            desktop.installUpdate();
         } catch (e) {
-            this._onError('Could not start the download');
+            this._onError('Could not start the installer');
         }
     },
 
@@ -3005,6 +3130,30 @@ const Updates = {
         const label = document.getElementById('update-progress-label');
         if (label) label.textContent = 'Download complete — follow the installer prompt.';
         showToast('Update downloaded', 'success');
+    },
+
+    /**
+     * Desktop only: the installer has been downloaded and its hash verified.
+     * Nothing has been applied yet -- it lands on restart, or on the next
+     * quit if the user walks away -- so the sheet switches to asking for one
+     * rather than claiming to be finished.
+     */
+    _onDownloaded(info) {
+        this._downloading = false;
+        this._readyToRestart = true;
+        if (info && info.versionName) {
+            this._latest = Object.assign({}, this._latest || {}, {
+                versionName: info.versionName,
+            });
+        }
+        // Re-render only if the sheet is still the thing on screen; the
+        // download runs in the background and the user may well have moved on.
+        const actions = document.getElementById('update-actions');
+        if (actions) {
+            this.showSheet(this._latest || {});
+        } else {
+            showToast('Update ready — restart Vamus to install', 'success');
+        }
     },
 
     _onError(message) {
@@ -3023,6 +3172,14 @@ const Updates = {
      */
     scheduleAutoCheck() {
         if (!this.available()) return;
+        // On desktop the main process owns the schedule (12s after launch,
+        // then every 6 hours) and pushes results in over IPC, because it keeps
+        // checking across page reloads and outlives any one renderer. All this
+        // side has to do is be listening.
+        if (this._desktop()) {
+            this.bindDesktop();
+            return;
+        }
         let last = 0;
         try { last = parseInt(localStorage.getItem('lastUpdateCheck') || '0', 10); } catch (e) {}
         if (Date.now() - last < this.CHECK_INTERVAL_MS) return;
@@ -3142,6 +3299,8 @@ async function clearMetadataCache() {
     try {
         await fetchWithRetry(getApiUrl('/api/cache/clear'), { method: 'POST' });
         if (typeof SearchAPI !== 'undefined') SearchAPI.clearCache();
+        if (window._artistCache && typeof window._artistCache.clear === 'function') window._artistCache.clear();
+        window._cachedHomeRecs = null;
         showToast('Search cache cleared', 'success');
     } catch (e) {
         showToast('Could not clear cache', 'error');
@@ -3249,7 +3408,11 @@ function openPlaylistCustomizerModal(playlistId) {
     const overlay = document.getElementById('modal-overlay');
     if (!overlay) return;
 
-    const bgVal = pl.customBgColor || '#4c1d95';
+    const bgVal = safeCssColor(pl.customBgColor, '#4c1d95');
+    const safeBanner = safeCssUrl(pl.bannerImage);
+    const safeCover = safeCssUrl(pl.coverImage);
+    const safePlIdJson = escapeAttr(JSON.stringify(pl.id));
+    const coverPreview = safeCover || (pl.tracks && pl.tracks[0] ? getTrackThumbnail(pl.tracks[0]) : FALLBACK_IMG);
 
     overlay.style.display = 'flex';
     overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:460px;padding:1.5rem">
@@ -3260,10 +3423,10 @@ function openPlaylistCustomizerModal(playlistId) {
         <p style="font-size:0.85rem;color:var(--text-secondary);margin-bottom:1rem">Personalize your playlist cover art, header banner image, or accent colors.</p>
 
         <!-- Live Preview Header Banner -->
-        <div id="pl-modal-banner-preview" style="height:90px;border-radius:var(--radius-md);margin-bottom:1.2rem;position:relative;overflow:hidden;display:flex;align-items:center;padding:1rem;background:${pl.bannerImage ? `url('${pl.bannerImage}') center/cover` : (bgVal === 'transparent' ? 'rgba(255,255,255,0.06)' : bgVal)}">
+        <div id="pl-modal-banner-preview" style="height:90px;border-radius:var(--radius-md);margin-bottom:1.2rem;position:relative;overflow:hidden;display:flex;align-items:center;padding:1rem;background:${safeBanner ? `url('${escapeAttr(safeBanner)}') center/cover` : (bgVal === 'transparent' ? 'rgba(255,255,255,0.06)' : bgVal)}">
             <div style="position:absolute;inset:0;background:linear-gradient(transparent, rgba(0,0,0,0.5));pointer-events:none"></div>
             <div style="position:relative;z-index:1;display:flex;align-items:center;gap:12px">
-                <img id="pl-modal-cover-preview" src="${pl.coverImage || (pl.tracks && pl.tracks[0] ? getTrackThumbnail(pl.tracks[0]) : FALLBACK_IMG)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" style="width:52px;height:52px;border-radius:var(--radius-sm);object-fit:cover;box-shadow:0 4px 12px rgba(0,0,0,0.4)">
+                <img id="pl-modal-cover-preview" src="${escapeAttr(coverPreview)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" style="width:52px;height:52px;border-radius:var(--radius-sm);object-fit:cover;box-shadow:0 4px 12px rgba(0,0,0,0.4)" alt="">
                 <div>
                     <div style="font-weight:700;font-size:1.1rem;color:#ffffff;text-shadow:0 2px 4px rgba(0,0,0,0.6)">${escapeHtml(pl.name)}</div>
                     <div style="font-size:0.8rem;color:rgba(255,255,255,0.8)">${pluralize(pl.tracks.length, 'track')}</div>
@@ -3277,9 +3440,9 @@ function openPlaylistCustomizerModal(playlistId) {
                 <label style="font-size:0.85rem;font-weight:600;color:var(--text-primary);display:block;margin-bottom:6px">Playlist Cover Photo</label>
                 <div style="display:flex;align-items:center;gap:10px">
                     <button class="action-btn primary" style="padding:0.4rem 0.8rem;font-size:0.8rem" onclick="document.getElementById('pl-cover-file-input').click()">Upload Cover</button>
-                    ${pl.coverImage ? `<button class="action-btn danger" style="padding:0.4rem 0.8rem;font-size:0.8rem" onclick="removePlaylistImage('${pl.id}', 'coverImage')">Remove</button>` : ''}
+                    ${safeCover ? `<button class="action-btn danger" style="padding:0.4rem 0.8rem;font-size:0.8rem" onclick="removePlaylistImage(${safePlIdJson}, 'coverImage')">Remove</button>` : ''}
                 </div>
-                <input type="file" id="pl-cover-file-input" accept="image/*" style="display:none" onchange="handlePlaylistFileChange(event, '${pl.id}', 'coverImage')">
+                <input type="file" id="pl-cover-file-input" accept="image/*" style="display:none" onchange="handlePlaylistFileChange(event, ${safePlIdJson}, 'coverImage')">
             </div>
 
             <!-- Header Banner Row -->
@@ -3287,15 +3450,15 @@ function openPlaylistCustomizerModal(playlistId) {
                 <label style="font-size:0.85rem;font-weight:600;color:var(--text-primary);display:block;margin-bottom:6px">Header Banner Image</label>
                 <div style="display:flex;align-items:center;gap:10px">
                     <button class="action-btn primary" style="padding:0.4rem 0.8rem;font-size:0.8rem" onclick="document.getElementById('pl-banner-file-input').click()">Upload Banner</button>
-                    ${pl.bannerImage ? `<button class="action-btn danger" style="padding:0.4rem 0.8rem;font-size:0.8rem" onclick="removePlaylistImage('${pl.id}', 'bannerImage')">Remove</button>` : ''}
+                    ${safeBanner ? `<button class="action-btn danger" style="padding:0.4rem 0.8rem;font-size:0.8rem" onclick="removePlaylistImage(${safePlIdJson}, 'bannerImage')">Remove</button>` : ''}
                 </div>
-                <input type="file" id="pl-banner-file-input" accept="image/*" style="display:none" onchange="handlePlaylistFileChange(event, '${pl.id}', 'bannerImage')">
+                <input type="file" id="pl-banner-file-input" accept="image/*" style="display:none" onchange="handlePlaylistFileChange(event, ${safePlIdJson}, 'bannerImage')">
             </div>
         </div>
 
         <div class="modal-actions" style="margin-top:1.2rem">
             <button class="modal-btn cancel" onclick="closeModal()">Close</button>
-            <button class="modal-btn create" onclick="savePlaylistColorCustomization('${pl.id}')">Save Changes</button>
+            <button class="modal-btn create" onclick="savePlaylistColorCustomization(${safePlIdJson})">Save Changes</button>
         </div>
     </div>`;
 }
@@ -3309,11 +3472,9 @@ function handlePlaylistFileChange(event, playlistId, field) {
     const maxH = field === 'coverImage' ? 500 : 400;
 
     compressImageFile(file, maxW, maxH, 0.8).then(base64 => {
+        // Store.updatePlaylistCustomization emits playlistsChanged which already re-renders the route
         Store.updatePlaylistCustomization(playlistId, { [field]: base64 });
         openPlaylistCustomizerModal(playlistId);
-        if (Router.currentRoute.startsWith('/playlist/')) {
-            Router.render(Router.currentRoute);
-        }
         showToast('Playlist image updated!');
     }).catch(e => {
         console.error('Playlist image processing failed:', e);
@@ -3324,9 +3485,6 @@ function handlePlaylistFileChange(event, playlistId, field) {
 function removePlaylistImage(playlistId, field) {
     Store.updatePlaylistCustomization(playlistId, { [field]: '' });
     openPlaylistCustomizerModal(playlistId);
-    if (Router.currentRoute.startsWith('/playlist/')) {
-        Router.render(Router.currentRoute);
-    }
     showToast('Customization removed');
 }
 
@@ -3336,9 +3494,6 @@ function savePlaylistColorCustomization(playlistId) {
         Store.updatePlaylistCustomization(playlistId, { customBgColor: input.value });
     }
     closeModal();
-    if (Router.currentRoute.startsWith('/playlist/')) {
-        Router.render(Router.currentRoute);
-    }
     showToast('Saved playlist customization!');
 }
 
@@ -3347,7 +3502,8 @@ function openColorWheelModal(colorKey, currentVal) {
     const overlay = document.getElementById('modal-overlay');
     if (!overlay) return;
     
-    let activeColor = (currentVal && currentVal.startsWith('#')) ? currentVal : '#1DB954';
+    const activeColor = safeCssColor(currentVal && currentVal.startsWith('#') ? currentVal : '#1DB954', '#1DB954');
+    const safeKey = escapeAttr(colorKey);
 
     overlay.style.display = 'flex';
     overlay.style.zIndex = '3200';
@@ -3359,53 +3515,72 @@ function openColorWheelModal(colorKey, currentVal) {
 
         <div style="position:relative;width:220px;height:220px;margin:0 auto 1.2rem auto">
             <canvas id="color-wheel-canvas" width="220" height="220" style="border-radius:50%;cursor:crosshair;touch-action:none;box-shadow:0 8px 24px rgba(0,0,0,0.5)"></canvas>
-            <div id="color-wheel-center-badge" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:44px;height:44px;border-radius:50%;border:3px solid #ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.4);background:${activeColor}"></div>
+            <div id="color-wheel-center-badge" style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:44px;height:44px;border-radius:50%;border:3px solid #ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.4);background:${escapeAttr(activeColor)}"></div>
         </div>
 
         <div style="display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:1.2rem">
             <span style="font-size:0.85rem;color:var(--text-secondary)">Hex:</span>
-            <input type="text" id="color-wheel-hex-input" value="${activeColor.toUpperCase()}" style="width:110px;padding:0.4rem 0.6rem;background:rgba(255,255,255,0.08);border:1px solid var(--border-color);border-radius:var(--radius-sm);color:var(--text-primary);font-family:monospace;font-size:0.95rem;text-align:center;outline:none">
+            <input type="text" id="color-wheel-hex-input" value="${escapeAttr(activeColor.toUpperCase())}" style="width:110px;padding:0.4rem 0.6rem;background:rgba(255,255,255,0.08);border:1px solid var(--border-color);border-radius:var(--radius-sm);color:var(--text-primary);font-family:monospace;font-size:0.95rem;text-align:center;outline:none">
         </div>
 
         <div style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-bottom:1.4rem">
-            <div class="preset-pill" style="background:#1DB954" onclick="selectColorWheelHex('${colorKey}', '#1DB954')"></div>
-            <div class="preset-pill" style="background:#00F2FE" onclick="selectColorWheelHex('${colorKey}', '#00F2FE')"></div>
-            <div class="preset-pill" style="background:#a855f7" onclick="selectColorWheelHex('${colorKey}', '#a855f7')"></div>
-            <div class="preset-pill" style="background:#ef4444" onclick="selectColorWheelHex('${colorKey}', '#ef4444')"></div>
-            <div class="preset-pill" style="background:#f59e0b" onclick="selectColorWheelHex('${colorKey}', '#f59e0b')"></div>
-            <div class="preset-pill" style="background:#ffffff" onclick="selectColorWheelHex('${colorKey}', '#ffffff')"></div>
-            <div class="preset-pill" style="background:#121212" onclick="selectColorWheelHex('${colorKey}', '#121212')"></div>
+            <div class="preset-pill" style="background:#1DB954" onclick="selectColorWheelHex('${safeKey}', '#1DB954')"></div>
+            <div class="preset-pill" style="background:#00F2FE" onclick="selectColorWheelHex('${safeKey}', '#00F2FE')"></div>
+            <div class="preset-pill" style="background:#a855f7" onclick="selectColorWheelHex('${safeKey}', '#a855f7')"></div>
+            <div class="preset-pill" style="background:#ef4444" onclick="selectColorWheelHex('${safeKey}', '#ef4444')"></div>
+            <div class="preset-pill" style="background:#f59e0b" onclick="selectColorWheelHex('${safeKey}', '#f59e0b')"></div>
+            <div class="preset-pill" style="background:#ffffff" onclick="selectColorWheelHex('${safeKey}', '#ffffff')"></div>
+            <div class="preset-pill" style="background:#121212" onclick="selectColorWheelHex('${safeKey}', '#121212')"></div>
         </div>
 
         <div class="modal-actions" style="justify-content:center">
             <button class="modal-btn cancel" onclick="openAppearanceModal()">Cancel</button>
-            <button class="modal-btn create" onclick="saveColorWheelSelection('${colorKey}')">Apply Color</button>
+            <button class="modal-btn create" onclick="saveColorWheelSelection('${safeKey}')">Apply Color</button>
         </div>
     </div>`;
 
     setTimeout(() => {
         initColorWheelCanvas(colorKey, activeColor);
-    }, 50);
+    }, 30);
 }
 
 function initColorWheelCanvas(colorKey, startColor) {
     const canvas = document.getElementById('color-wheel-canvas');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const radius = canvas.width / 2;
+    const size = canvas.width;
+    const radius = size / 2;
 
-    for (let x = -radius; x < radius; x++) {
-        for (let y = -radius; y < radius; y++) {
-            const distance = Math.sqrt(x * x + y * y);
-            if (distance <= radius) {
-                const angle = Math.atan2(y, x);
-                const hue = ((angle * (180 / Math.PI)) + 360) % 360;
-                const saturation = Math.min(100, (distance / radius) * 100);
-                ctx.fillStyle = `hsl(${hue}, ${saturation}%, 50%)`;
-                ctx.fillRect(x + radius, y + radius, 1, 1);
+    // Render all pixels in one ImageData pass (<3ms vs ~400ms for 38k fillRect calls)
+    const imgData = ctx.createImageData(size, size);
+    const data = imgData.data;
+    for (let py = 0; py < size; py++) {
+        const y = py - radius;
+        for (let px = 0; px < size; px++) {
+            const x = px - radius;
+            const dist = Math.sqrt(x * x + y * y);
+            if (dist <= radius) {
+                const hue = ((Math.atan2(y, x) * (180 / Math.PI)) + 360) % 360;
+                const s = Math.min(1, dist / radius);
+                const c = s; // l = 0.5 => (1 - |2*0.5 - 1|) * s = s
+                const xCol = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+                const m = 0.5 - c / 2;
+                let r = 0, g = 0, b = 0;
+                if (hue < 60) { r = c; g = xCol; }
+                else if (hue < 120) { r = xCol; g = c; }
+                else if (hue < 180) { g = c; b = xCol; }
+                else if (hue < 240) { g = xCol; b = c; }
+                else if (hue < 300) { r = xCol; b = c; }
+                else { r = c; b = xCol; }
+                const idx = (py * size + px) * 4;
+                data[idx] = Math.round((r + m) * 255);
+                data[idx + 1] = Math.round((g + m) * 255);
+                data[idx + 2] = Math.round((b + m) * 255);
+                data[idx + 3] = 255;
             }
         }
     }
+    ctx.putImageData(imgData, 0, 0);
 
     const pickColor = (e) => {
         const rect = canvas.getBoundingClientRect();
@@ -3426,11 +3601,16 @@ function initColorWheelCanvas(colorKey, startColor) {
     let isDragging = false;
     canvas.onmousedown = (e) => { isDragging = true; pickColor(e); };
     canvas.onmousemove = (e) => { if (isDragging) pickColor(e); };
-    window.onmouseup = () => { isDragging = false; };
-
     canvas.ontouchstart = (e) => { isDragging = true; pickColor(e); };
     canvas.ontouchmove = (e) => { if (isDragging) pickColor(e); };
-    window.ontouchend = () => { isDragging = false; };
+
+    if (window._colorWheelEndHandler) {
+        window.removeEventListener('mouseup', window._colorWheelEndHandler);
+        window.removeEventListener('touchend', window._colorWheelEndHandler);
+    }
+    window._colorWheelEndHandler = () => { isDragging = false; };
+    window.addEventListener('mouseup', window._colorWheelEndHandler);
+    window.addEventListener('touchend', window._colorWheelEndHandler);
 }
 
 function selectColorWheelHex(colorKey, hex) {
@@ -3458,4 +3638,285 @@ function hslToHex(h, s, l) {
         return Math.round(255 * color).toString(16).padStart(2, '0');
     };
     return `#${f(0)}${f(8)}${f(4)}`;
+}
+
+/* =============================================
+   Cloud Sync UI
+   =============================================
+   The mechanics live in js/sync.js. This is the settings screen for it, the
+   pairing flow, and the "carry on from your phone" prompt.
+   ============================================= */
+
+function cloudSyncStatusLine(status) {
+    if (!status.configured) return { text: 'Not set up', color: 'var(--text-muted)' };
+    if (!status.enabled) return { text: 'Paused', color: 'var(--text-muted)' };
+    switch (status.state) {
+        case 'syncing': return { text: 'Syncing…', color: 'var(--text-secondary)' };
+        case 'offline': return { text: 'Offline — will sync when reconnected', color: 'var(--text-muted)' };
+        case 'error': return { text: 'Error: ' + (status.error || 'unknown'), color: 'var(--danger-color)' };
+        default:
+            if (!status.lastSyncAt) return { text: 'Waiting for first sync…', color: 'var(--text-secondary)' };
+            return {
+                text: 'In sync · last checked ' + timeAgo(status.lastSyncAt),
+                color: 'var(--primary-color)',
+            };
+    }
+}
+
+function timeAgo(ts) {
+    const seconds = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    if (seconds < 60) return 'just now';
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return minutes + (minutes === 1 ? ' minute ago' : ' minutes ago');
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+    return new Date(ts).toLocaleDateString();
+}
+
+function openCloudSyncModal() {
+    const overlay = document.getElementById('modal-overlay');
+    if (!overlay || typeof CloudSync === 'undefined') return;
+
+    const status = CloudSync.status();
+    const line = cloudSyncStatusLine(status);
+
+    overlay.style.display = 'flex';
+    overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:520px">
+        <h3>☁️ Cloud Sync</h3>
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin-top:0.5rem">
+            Keeps playlists, liked songs, theme, history and your playhead the same on
+            every device. Your own free Supabase project stores it — nothing goes through
+            anyone else's server.
+        </p>
+
+        <div style="margin-top:0.9rem;padding:0.7rem 0.85rem;background:rgba(255,255,255,0.04);
+                    border-radius:var(--radius-sm);display:flex;align-items:center;gap:10px">
+            <span style="font-size:1.1rem">${status.state === 'error' ? '⚠️' : status.enabled ? '🟢' : '⚪'}</span>
+            <span id="cloud-sync-status" style="font-size:0.84rem;color:${line.color}">${escapeHtml(line.text)}</span>
+        </div>
+
+        ${status.configured ? `
+        <div style="margin-top:1.1rem">
+            <div style="font-weight:600;font-size:0.9rem;margin-bottom:6px">Add another device</div>
+            <p style="font-size:0.8rem;color:var(--text-secondary);margin-bottom:8px">
+                Copy this and paste it into Cloud Sync on your other device. It carries the
+                project URL, the key and the sync code, so nothing has to be retyped.
+            </p>
+            <textarea id="cloud-sync-pairing" readonly onclick="this.select()"
+                style="width:100%;height:62px;resize:none;background:var(--bg-color);
+                       border:1px solid var(--border-color);border-radius:var(--radius-sm);
+                       color:var(--text-secondary);font-family:monospace;font-size:0.72rem;
+                       padding:8px">${escapeHtml(CloudSync.pairingString())}</textarea>
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+                <button class="modal-btn" style="background:var(--surface-color);border:1px solid var(--border-color);color:var(--text-primary);flex:1;min-width:120px;font-size:0.82rem" onclick="copyCloudSyncPairing()">📋 Copy</button>
+                <button class="modal-btn" style="background:var(--surface-color);border:1px solid var(--border-color);color:var(--text-primary);flex:1;min-width:120px;font-size:0.82rem" onclick="cloudSyncNowFromSettings()">🔄 Sync now</button>
+            </div>
+        </div>
+
+        <div style="margin-top:1.1rem;display:flex;align-items:center;justify-content:space-between;gap:10px">
+            <div>
+                <div style="font-weight:600;font-size:0.88rem">Resume across devices</div>
+                <div style="font-size:0.78rem;color:var(--text-secondary)">
+                    Offer to carry on from where the other device stopped.
+                </div>
+            </div>
+            <label class="toggle-switch" style="flex:none">
+                <input type="checkbox" id="cloud-sync-resume-toggle" ${CloudSync.resumeEnabled() ? 'checked' : ''}
+                    onchange="CloudSync.setResumeEnabled(this.checked)">
+                <span class="toggle-slider"></span>
+            </label>
+        </div>
+
+        <div style="margin-top:0.9rem;display:flex;align-items:center;justify-content:space-between;gap:10px">
+            <div>
+                <div style="font-weight:600;font-size:0.88rem">Sync enabled</div>
+                <div style="font-size:0.78rem;color:var(--text-secondary)">
+                    Turn off to keep this device's library local. Nothing is deleted.
+                </div>
+            </div>
+            <label class="toggle-switch" style="flex:none">
+                <input type="checkbox" id="cloud-sync-enabled-toggle" ${status.enabled ? 'checked' : ''}
+                    onchange="CloudSync.setEnabled(this.checked);openCloudSyncModal()">
+                <span class="toggle-slider"></span>
+            </label>
+        </div>
+        ` : ''}
+
+        <details ${status.configured ? '' : 'open'} style="margin-top:1.2rem">
+            <summary style="cursor:pointer;font-weight:600;font-size:0.88rem;color:var(--text-primary)">
+                ${status.configured ? 'Change setup' : 'Set it up'}
+            </summary>
+
+            <div style="margin-top:0.8rem">
+                <div style="font-size:0.8rem;color:var(--text-secondary);margin-bottom:10px">
+                    <strong>Already set up on your other device?</strong> Paste its sync string here
+                    and that's it.
+                </div>
+                <textarea id="cloud-sync-paste" placeholder="vamus1:…"
+                    style="width:100%;height:56px;resize:none;background:var(--bg-color);
+                           border:1px solid var(--border-color);border-radius:var(--radius-sm);
+                           color:var(--text-primary);font-family:monospace;font-size:0.72rem;padding:8px"></textarea>
+                <button class="modal-btn create" style="width:100%;margin-top:8px;font-size:0.84rem"
+                    onclick="applyCloudSyncPairing()">Pair this device</button>
+
+                <div style="font-size:0.8rem;color:var(--text-secondary);margin:1.1rem 0 10px">
+                    <strong>First device?</strong> Create a free project at supabase.com, run
+                    <code style="font-size:0.75rem">supabase/schema.sql</code> from the Vamus repo in its
+                    SQL editor, then paste the project URL and anon key from
+                    Project Settings → API.
+                </div>
+                <input type="text" id="cloud-sync-url" placeholder="https://xxxxxxxx.supabase.co"
+                    value="${escapeHtml(status.url || '')}"
+                    style="width:100%;padding:9px;background:var(--bg-color);border:1px solid var(--border-color);
+                           border-radius:var(--radius-sm);color:var(--text-primary);font-size:0.82rem">
+                <input type="password" id="cloud-sync-key" placeholder="anon public key"
+                    style="width:100%;padding:9px;margin-top:8px;background:var(--bg-color);
+                           border:1px solid var(--border-color);border-radius:var(--radius-sm);
+                           color:var(--text-primary);font-size:0.82rem">
+                <div style="display:flex;gap:8px;margin-top:8px">
+                    <input type="text" id="cloud-sync-code" placeholder="sync code"
+                        value="${escapeHtml(status.code || '')}"
+                        style="flex:1;padding:9px;background:var(--bg-color);border:1px solid var(--border-color);
+                               border-radius:var(--radius-sm);color:var(--text-primary);
+                               font-family:monospace;font-size:0.78rem">
+                    <button class="modal-btn" style="background:var(--surface-color);border:1px solid var(--border-color);color:var(--text-primary);font-size:0.8rem;white-space:nowrap" onclick="generateCloudSyncCode()">Generate</button>
+                </div>
+                <p style="font-size:0.74rem;color:var(--text-muted);margin-top:7px">
+                    The sync code is the password to your library — anyone who has it can read
+                    and change it. Generate one rather than inventing it.
+                </p>
+                <button class="modal-btn create" style="width:100%;margin-top:10px;font-size:0.84rem"
+                    onclick="saveCloudSyncConfig()">Save and start syncing</button>
+            </div>
+        </details>
+
+        <div class="modal-actions" style="margin-top:1.5rem">
+            <button class="modal-btn create" onclick="closeModal()">Close</button>
+        </div>
+    </div>`;
+
+    // Live status while the sheet is open, so "Sync now" visibly does something.
+    window.onCloudSyncStatus = function (next) {
+        const el = document.getElementById('cloud-sync-status');
+        if (!el) { window.onCloudSyncStatus = null; return; }
+        const l = cloudSyncStatusLine(next);
+        el.textContent = l.text;
+        el.style.color = l.color;
+    };
+}
+
+function cloudSyncNowFromSettings() {
+    CloudSync.syncNow();
+    showToast('Syncing…', 'info');
+}
+
+function generateCloudSyncCode() {
+    const input = document.getElementById('cloud-sync-code');
+    if (input) input.value = CloudSync.generateCode();
+}
+
+function saveCloudSyncConfig() {
+    const url = (document.getElementById('cloud-sync-url') || {}).value || '';
+    const key = (document.getElementById('cloud-sync-key') || {}).value || '';
+    const code = (document.getElementById('cloud-sync-code') || {}).value || '';
+
+    if (!url || !code) {
+        showToast('Project URL and sync code are both needed', 'error');
+        return;
+    }
+    // The key field is a password input and starts empty on reopen, so an
+    // empty value means "leave it alone", not "clear it".
+    let existingKey = '';
+    try { existingKey = localStorage.getItem('vamus_sync_key') || ''; } catch (e) {}
+    if (!key && !existingKey) {
+        showToast('Paste the anon key from Supabase', 'error');
+        return;
+    }
+
+    try {
+        CloudSync.saveConfig({ url, key: key || existingKey, code });
+        showToast('Cloud sync on — first sync starting', 'success');
+        openCloudSyncModal();
+    } catch (err) {
+        showToast(String(err.message || err), 'error');
+    }
+}
+
+function applyCloudSyncPairing() {
+    const text = (document.getElementById('cloud-sync-paste') || {}).value || '';
+    if (!text.trim()) { showToast('Paste the sync string first', 'error'); return; }
+    try {
+        CloudSync.applyPairingString(text);
+        showToast('Paired — syncing now', 'success');
+        openCloudSyncModal();
+    } catch (err) {
+        showToast(String(err.message || err), 'error');
+    }
+}
+
+function copyCloudSyncPairing() {
+    const text = CloudSync.pairingString();
+    if (!text) return;
+    // Android's clipboard goes through the native bridge; navigator.clipboard
+    // needs a secure origin, which the WebView's http://127.0.0.1 is not.
+    try {
+        const ams = window.AndroidMediaSession;
+        if (ams && typeof ams.copyToClipboard === 'function') {
+            ams.copyToClipboard(text);
+            showToast('Sync string copied', 'success');
+            return;
+        }
+    } catch (e) {}
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(text)
+            .then(() => showToast('Sync string copied', 'success'))
+            .catch(() => showToast('Select the text and copy it', 'info'));
+    } else {
+        const box = document.getElementById('cloud-sync-pairing');
+        if (box) box.select();
+        showToast('Select the text and copy it', 'info');
+    }
+}
+
+/**
+ * "Carry on from your phone." Shown once per launch, only when the other
+ * device left something worth resuming — see CloudSync._maybeOfferResume.
+ */
+function showResumeSheet(state) {
+    const overlay = document.getElementById('modal-overlay');
+    if (!overlay || !state || !state.track) return;
+    // Never over the top of something the user already opened.
+    if (overlay.style.display === 'flex') return;
+
+    const track = state.track;
+    const position = state.positionSeconds || 0;
+    const stamp = `${Math.floor(position / 60)}:${String(Math.round(position % 60)).padStart(2, '0')}`;
+    const where = state.deviceLabel && state.deviceLabel !== CloudSync.deviceLabel()
+        ? state.deviceLabel : 'your other device';
+
+    overlay.style.display = 'flex';
+    overlay.innerHTML = `<div class="modal-box" onclick="event.stopPropagation()" style="max-width:400px">
+        <h3>▶️ Carry on listening?</h3>
+        <div style="display:flex;gap:12px;align-items:center;margin-top:1rem">
+            ${track.thumbnail ? `<img src="${escapeHtml(track.thumbnail)}" alt=""
+                style="width:56px;height:56px;border-radius:var(--radius-sm);object-fit:cover;flex:none">` : ''}
+            <div style="min-width:0">
+                <div style="font-weight:600;font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(track.title || 'Unknown track')}</div>
+                <div style="font-size:0.82rem;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(track.artist || '')}</div>
+                <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px">Paused at ${stamp} on ${escapeHtml(where)}</div>
+            </div>
+        </div>
+        <div class="modal-actions" style="margin-top:1.4rem">
+            <button class="modal-btn cancel" onclick="closeModal()">No thanks</button>
+            <button class="modal-btn create" onclick="resumeFromOtherDevice()">Resume</button>
+        </div>
+    </div>`;
+
+    window._vamusResumeState = state;
+}
+
+function resumeFromOtherDevice() {
+    const state = window._vamusResumeState;
+    closeModal();
+    if (state) CloudSync.resume(state);
 }

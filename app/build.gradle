@@ -1,4 +1,6 @@
 apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 apply plugin: 'com.chaquo.python'
 
 // Release signing credentials, kept out of the repo.
@@ -25,14 +27,9 @@ android {
         // First release-signed build. versionCode is what the in-app updater
         // compares, so it must only ever increase — it starts at 100 to leave
         // the old debug-signed 1..30 range unambiguously behind.
-        versionCode 100
-        versionName "1.0.0"
+        versionCode 101
+        versionName "0.1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        aaptOptions {
-             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
-            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
-        }
         ndk {
             abiFilters "arm64-v8a", "x86_64"
         }
@@ -48,11 +45,17 @@ android {
         }
     }
 
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
     sourceSets {
         main {
-            assets {
-                srcDirs = ["src/main/assets"]
-            }
             python {
                 srcDirs = ["src/main/py"]
                 // Never package secrets (e.g. a developer's local Gemini API
@@ -60,10 +63,9 @@ android {
                 // user enters in Settings, so no .env is needed at runtime.
                 exclude "**/.env"
                 exclude "**/.env.*"
-                // Runtime state, not source. Whatever happens to be sitting in
-                // the working tree when the APK is built otherwise ships to
-                // every user: the e2e suite leaves a test playlist in
-                // vamus_user_data.json and a 3.4MB track under downloads/.
+                // Native Compose UI replaces the old WebView static frontend
+                exclude "**/static/**"
+                // Runtime state, not source.
                 exclude "**/vamus_user_data.json"
                 exclude "**/downloads/**"
                 exclude "**/__pycache__/**"
@@ -77,10 +79,6 @@ android {
                 storePassword keystoreProperties['storePassword']
                 keyAlias keystoreProperties['keyAlias']
                 keyPassword keystoreProperties['keyPassword']
-                // minSdk is 24, and APK Signature Scheme v2 is understood from
-                // API 24 on, so the old v1 JAR signing adds nothing here — AGP
-                // drops it automatically. v3 additionally allows rotating to a
-                // new key later without forcing every user to reinstall.
                 enableV2Signing true
                 enableV3Signing true
             }
@@ -89,54 +87,60 @@ android {
 
     buildTypes {
         release {
-            // Chaquopy loads Python classes reflectively and Media3 uses
-            // reflection in places, so shrinking needs a proper keep-rule pass
-            // before it can be turned on. Resource shrinking is off with it.
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
             if (hasReleaseKeystore) {
                 signingConfig signingConfigs.release
             } else {
-                // Fail loudly rather than silently emitting an unsigned or
-                // debug-signed "release" that can never update a real install.
                 logger.warn("WARNING: keystore.properties not found — " +
                         "the release build will NOT be signed with the release key.")
             }
         }
     }
 
-    // Media3 marks many APIs @UnstableApi, which the lint check flags as errors.
-    // We knowingly use them (LoadControl, HTTP data source, media source factory).
     lint {
         disable 'UnsafeOptInUsageError'
     }
 }
 
-repositories {
-    flatDir{
-        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
-    }
-}
-
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.core:core-ktx:1.15.0"
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
-    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
-    implementation project(':capacitor-android')
-    // ExoPlayer (Media3) — used for audio playback instead of MediaPlayer so we
-    // can start playing after a tiny buffer (fast startup on throttled YouTube
-    // stream URLs) and follow http->https redirects natively.
+    implementation "androidx.activity:activity-compose:1.10.0"
+
+    // Jetpack Compose (Material 3, native 60/120Hz UI — zero WebView)
+    def composeBom = platform("androidx.compose:compose-bom:2025.01.01")
+    implementation composeBom
+    implementation "androidx.compose.ui:ui"
+    implementation "androidx.compose.ui:ui-graphics"
+    implementation "androidx.compose.ui:ui-tooling-preview"
+    implementation "androidx.compose.foundation:foundation"
+    implementation "androidx.compose.animation:animation"
+    implementation "androidx.compose.material3:material3"
+    implementation "androidx.compose.material:material-icons-extended"
+    implementation "androidx.lifecycle:lifecycle-runtime-compose:2.8.7"
+    implementation "androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7"
+    debugImplementation "androidx.compose.ui:ui-tooling"
+
+    // Hardware-accelerated image loading & disk/memory caching
+    implementation "io.coil-kt:coil-compose:2.7.0"
+
+    // Networking & Coroutines
+    implementation "com.squareup.okhttp3:okhttp:4.12.0"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
+
+    // ExoPlayer (Media3) — native audio playback with 250 MB LRU disk cache
     implementation "androidx.media3:media3-exoplayer:1.4.1"
     implementation "androidx.media3:media3-common:1.4.1"
     implementation "androidx.media3:media3-datasource:1.4.1"
+
     testImplementation "junit:junit:$junitVersion"
+    testImplementation "org.json:json:20240303"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
-    implementation project(':capacitor-cordova-android-plugins')
 }
-
-apply from: 'capacitor.build.gradle'
 
 try {
     def servicesJSON = file('google-services.json')
@@ -146,10 +150,4 @@ try {
 } catch(Exception e) {
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }
-
-task syncWebAssets(type: Copy) {
-    from 'src/main/py/static'
-    into 'src/main/assets/public'
-}
-preBuild.dependsOn syncWebAssets
 

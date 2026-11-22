@@ -16,6 +16,8 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * In-app updates for a sideloaded APK.
@@ -38,7 +40,7 @@ import java.net.URL;
  * security boundary here, which is why the manifest URL only decides *what*
  * to download, never whether it is trusted.
  */
-final class UpdateManager {
+public final class UpdateManager {
 
     /**
      * Update manifest. Must be HTTPS: over plain HTTP anyone on the network
@@ -54,10 +56,25 @@ final class UpdateManager {
     private static final long MAX_APK_BYTES = 300L * 1024 * 1024;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean DOWNLOAD_IN_PROGRESS = new AtomicBoolean(false);
 
     private UpdateManager() {}
 
-    interface Callback {
+    private static boolean isTrustedApkUrl(String apkUrl) {
+        if (apkUrl == null || !apkUrl.startsWith("https://")) return false;
+        try {
+            URL u = new URL(apkUrl);
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
+            if ("github.com".equals(host)) {
+                return u.getPath() != null && u.getPath().startsWith("/vasosofuji/vamus-apk/releases/");
+            }
+            return host.endsWith(".githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public interface Callback {
         void onResult(String json);
     }
 
@@ -73,7 +90,7 @@ final class UpdateManager {
      * Fetch the manifest and compare versions. Runs off the main thread and
      * reports back on it.
      */
-    static void checkForUpdate(final Activity activity, final long installedVersionCode,
+    public static void checkForUpdate(final Activity activity, final long installedVersionCode,
                                final Callback callback) {
         new Thread(new Runnable() {
             @Override
@@ -96,21 +113,21 @@ final class UpdateManager {
                         result = jsonError("manifest HTTP " + code);
                     } else {
                         StringBuilder sb = new StringBuilder();
-                        InputStream in = conn.getInputStream();
-                        byte[] buf = new byte[4096];
-                        int n;
-                        // Cap the read: a manifest is a few hundred bytes, and
-                        // an unbounded read of an unexpected response would
-                        // happily fill memory.
-                        while ((n = in.read(buf)) > 0 && sb.length() < 64 * 1024) {
-                            sb.append(new String(buf, 0, n, "UTF-8"));
+                        try (InputStream in = conn.getInputStream()) {
+                            byte[] buf = new byte[4096];
+                            int n;
+                            // Cap the read: a manifest is a few hundred bytes, and
+                            // an unbounded read of an unexpected response would
+                            // happily fill memory.
+                            while ((n = in.read(buf)) > 0 && sb.length() < 64 * 1024) {
+                                sb.append(new String(buf, 0, n, "UTF-8"));
+                            }
                         }
-                        in.close();
 
                         JSONObject manifest = new JSONObject(sb.toString());
                         long latest = manifest.optLong("versionCode", 0);
                         String apkUrl = manifest.optString("apkUrl", "");
-                        boolean secureApkUrl = apkUrl.startsWith("https://");
+                        boolean secureApkUrl = isTrustedApkUrl(apkUrl);
 
                         JSONObject out = new JSONObject()
                                 .put("ok", true)
@@ -145,16 +162,20 @@ final class UpdateManager {
      * Download the APK, reporting progress into the WebView, then open the
      * installer.
      */
-    static void downloadAndInstall(final Activity activity, final String apkUrl,
+    public static void downloadAndInstall(final Activity activity, final String apkUrl,
                                    final ProgressReporter reporter) {
+        if (!DOWNLOAD_IN_PROGRESS.compareAndSet(false, true)) {
+            reporter.onError("update download already in progress");
+            return;
+        }
         new Thread(new Runnable() {
             @Override
             public void run() {
                 HttpURLConnection conn = null;
                 File target = null;
                 try {
-                    if (!apkUrl.startsWith("https://")) {
-                        throw new SecurityException("refusing non-HTTPS APK URL");
+                    if (!isTrustedApkUrl(apkUrl)) {
+                        throw new SecurityException("refusing untrusted or non-HTTPS APK URL");
                     }
 
                     File dir = new File(activity.getCacheDir(), "updates");
@@ -176,33 +197,35 @@ final class UpdateManager {
                     conn.setInstanceFollowRedirects(true);
                     int code = conn.getResponseCode();
                     if (code != 200) throw new java.io.IOException("HTTP " + code);
+                    if (!"https".equalsIgnoreCase(conn.getURL().getProtocol())) {
+                        throw new SecurityException("update redirected to non-HTTPS URL");
+                    }
 
                     long total = conn.getContentLengthLong();
-                    InputStream in = conn.getInputStream();
-                    FileOutputStream out = new FileOutputStream(target);
-                    byte[] buf = new byte[16 * 1024];
                     long written = 0;
-                    int n;
-                    int lastPercent = -1;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        written += n;
-                        if (written > MAX_APK_BYTES) {
-                            throw new java.io.IOException("update exceeds size limit");
-                        }
-                        if (total > 0) {
-                            int percent = (int) ((written * 100) / total);
-                            // Only report on change, or the JS bridge is hit
-                            // hundreds of times a second for no benefit.
-                            if (percent != lastPercent) {
-                                lastPercent = percent;
-                                reporter.onProgress(percent, written, total);
+                    try (InputStream in = conn.getInputStream();
+                         FileOutputStream out = new FileOutputStream(target)) {
+                        byte[] buf = new byte[16 * 1024];
+                        int n;
+                        int lastPercent = -1;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            written += n;
+                            if (written > MAX_APK_BYTES) {
+                                throw new java.io.IOException("update exceeds size limit");
+                            }
+                            if (total > 0) {
+                                int percent = (int) ((written * 100) / total);
+                                // Only report on change, or the JS bridge is hit
+                                // hundreds of times a second for no benefit.
+                                if (percent != lastPercent) {
+                                    lastPercent = percent;
+                                    reporter.onProgress(percent, written, total);
+                                }
                             }
                         }
+                        out.flush();
                     }
-                    out.flush();
-                    out.close();
-                    in.close();
 
                     if (written == 0) throw new java.io.IOException("empty download");
                     if (total > 0 && written != total) {
@@ -219,6 +242,7 @@ final class UpdateManager {
                     reporter.onError(String.valueOf(e.getMessage()));
                 } finally {
                     if (conn != null) conn.disconnect();
+                    DOWNLOAD_IN_PROGRESS.set(false);
                 }
             }
         }, "vamus-update-download").start();
@@ -247,7 +271,7 @@ final class UpdateManager {
      * On Android 8+ the app needs the user's permission to install packages.
      * Returns true when it already has it.
      */
-    static boolean canRequestInstall(Activity activity) {
+    public static boolean canRequestInstall(Activity activity) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true;
         try {
             return activity.getPackageManager().canRequestPackageInstalls();
@@ -257,7 +281,7 @@ final class UpdateManager {
     }
 
     /** Send the user to the "allow from this source" settings screen. */
-    static void openInstallPermissionSettings(Activity activity) {
+    public static void openInstallPermissionSettings(Activity activity) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         try {
             Intent intent = new Intent(
@@ -270,7 +294,7 @@ final class UpdateManager {
         }
     }
 
-    interface ProgressReporter {
+    public interface ProgressReporter {
         void onProgress(int percent, long written, long total);
         void onComplete();
         void onError(String message);

@@ -9,9 +9,11 @@ import json
 import re
 import functools
 import shutil
+import unicodedata
 import urllib.parse
 
 from flask import Flask, jsonify, request, redirect, send_from_directory
+from werkzeug.security import safe_join
 import requests as http_requests
 
 # Load .env file manually
@@ -26,7 +28,32 @@ try:
 except Exception as e:
     print("Error loading .env file:", e)
 
-app = Flask(__name__, static_folder='static')
+# ---------------------------------------------------------------------------
+# Install locations.
+#
+# On Android the backend runs from its own Chaquopy source directory, so
+# everything it touches -- the SPA, the library JSON, downloaded audio -- can
+# live next to app.py. The desktop build cannot work that way: its code ships
+# read-only inside the installer, and under PyInstaller __file__ points into a
+# temp extraction directory that is wiped when the app exits, so a library
+# written there would vanish on quit.
+#
+# Both roots are therefore overridable by environment variable. Left unset --
+# which is always the case on Android -- they resolve to exactly the paths
+# used before, so on-device behaviour is unchanged.
+# ---------------------------------------------------------------------------
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# The SPA to serve. The desktop build points this at the canonical frontend
+# under app/src/main/assets/public rather than the stale static/ fork, so
+# there is only ever one copy of the UI to keep in step.
+STATIC_DIR = os.environ.get('VAMUS_STATIC_DIR') or os.path.join(_APP_DIR, 'static')
+
+# Writable state: the user library, offline downloads, caches.
+DATA_DIR = os.environ.get('VAMUS_DATA_DIR') or _APP_DIR
+os.makedirs(DATA_DIR, exist_ok=True)
+
+app = Flask(__name__, static_folder=STATIC_DIR)
 
 # ---------------------------------------------------------------------------
 # Debug log ring buffer (surfaced in the in-app diagnostics panel via
@@ -425,15 +452,108 @@ def map_piped_item(item):
 
 
 # ---------------------------------------------------------------------------
-# CORS
+# Unicode, validation & CORS helpers
 # ---------------------------------------------------------------------------
+
+_VIDEO_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
+_ALBUM_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{4,128}$')
+_EXTRA_LATIN_FOLDS = str.maketrans({
+    'đ': 'd', 'Đ': 'd',
+    'ł': 'l', 'Ł': 'l',
+    'ø': 'o', 'Ø': 'o',
+    'æ': 'ae', 'Æ': 'ae',
+    'œ': 'oe', 'Œ': 'oe',
+    'ß': 'ss',
+    'þ': 'th', 'Þ': 'th',
+    'ı': 'i',
+})
+
+
+def _fold_text(text):
+    """Unicode-safe, diacritic-insensitive fold for international matching.
+
+    Preserves non-Latin scripts (Cyrillic, CJK, Arabic, Greek, Hebrew, etc.)
+    while folding Latin diacritics (e.g. 'Đorđe Balašević' -> 'dorde balasevic',
+    'Željko' -> 'zeljko', 'Beyoncé' -> 'beyonce', 'Måneskin' -> 'maneskin').
+    """
+    if not text:
+        return ''
+    s = unicodedata.normalize('NFKC', str(text)).translate(_EXTRA_LATIN_FOLDS)
+    s = unicodedata.normalize('NFKD', s)
+    s = ''.join(ch for ch in s if unicodedata.category(ch) != 'Mn')
+    return re.sub(r'\s+', ' ', s.casefold()).strip()
+
+
+def _strip_artist_suffix(name):
+    if not name:
+        return ''
+    s = re.sub(r'\s*-\s*Topic$', '', str(name).strip(), flags=re.IGNORECASE)
+    s = re.sub(r'\s*VEVO$', '', s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+def _is_valid_video_id(vid):
+    return bool(vid and _VIDEO_ID_RE.match(vid))
+
+
+def _is_placeholder_avatar(url):
+    if not url:
+        return True
+    return 'gstatic.com/youtube/media/ytm/images/artist_avatar' in url
+
+
+_AI_MUSIC_RE = re.compile(
+    r'(?:'
+    r'\b(?:suno(?:\s*ai)?|udio(?:\s*ai)?|riffusion|musicgen|boomy|mubert|soundraw|elevenlabs|aimusic)\b'
+    r'|\ba\.?i\.?[\s\-_]+(?:music|generated|cover|covers|song|songs|version|vocals?|voice|remix|parody|band|singer|artist|slop|tracks?|mix|radio|beats?|lo[\-\s]?fi|jazz|rock|metal|pop|rap|blues|country|soul|funk|synthwave|ambient|chill|records|tunes|sounds?|melod(?:y|ies))\b'
+    r'|\b(?:made|created|generated|sung|performed)\s+(?:with|by|using)\s+a\.?i\.?\b'
+    r'|\b(?:cover|song|music|version|vocals?|voice|remix|beats?)\s+(?:by\s+)?a\.?i\.?\b'
+    r'|[\(\[\|]\s*a\.?i\.?\s*[\)\]\|\-]'
+    r')',
+    re.IGNORECASE,
+)
+
+_QUERY_WANTS_AI_RE = re.compile(
+    r'\b(?:suno|udio|riffusion|musicgen|ai\s+(?:music|cover|song|generated|voice|remix))\b',
+    re.IGNORECASE,
+)
+
+
+def _is_ai_music(title='', artist=''):
+    combined = f'{title or ""} {artist or ""}'.strip()
+    if not combined:
+        return False
+    return bool(_AI_MUSIC_RE.search(combined))
+
+
+def _query_requests_ai(q=''):
+    return bool(q and _QUERY_WANTS_AI_RE.search(q))
+
+
+def _is_allowed_origin(origin):
+    if not origin:
+        return False
+    if origin in ('null', 'capacitor://localhost', 'ionic://localhost', 'app://localhost'):
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        return parsed.scheme in ('http', 'https') and parsed.hostname in ('localhost', '127.0.0.1', '::1')
+    except Exception:
+        return False
 
 
 @app.after_request
 def add_cors_headers(response):
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization'
+    origin = request.headers.get('Origin')
+    if origin and _is_allowed_origin(origin):
+        response.headers['Access-Control-Allow-Origin'] = origin
+        response.headers['Vary'] = 'Origin'
+    elif not origin:
+        # Native / same-origin / file:// requests without Origin header
+        response.headers['Access-Control-Allow-Origin'] = 'http://localhost'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization,X-Gemini-Key'
     response.headers['Access-Control-Allow-Methods'] = 'GET,POST,OPTIONS'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
 
 
@@ -458,10 +578,13 @@ def spa_catch_all(path):
     """Serve static files if they exist, otherwise serve index.html for SPA routing."""
     if path.startswith('api/'):
         return jsonify({'error': 'Not found'}), 404
-    static_file = os.path.join(app.static_folder, path)
-    if os.path.isfile(static_file):
+    static_file = safe_join(app.static_folder, path)
+    if static_file and os.path.isfile(static_file):
         return send_from_directory(app.static_folder, path)
     return send_from_directory(app.static_folder, 'index.html')
+
+
+_GOOGLE_IMG_SIZE_RE = re.compile(r'=(?:w\d+-h\d+|s\d+)[^?]*$')
 
 
 def get_high_res_avatar(url):
@@ -469,9 +592,10 @@ def get_high_res_avatar(url):
         return ''
     if url.startswith('//'):
         url = 'https:' + url
-    if '=' in url and ('googleusercontent.com' in url or 'ggpht.com' in url):
-        base = url.split('=')[0]
-        return base + '=w800-h800-p-l90-rj'
+    # Only rewrite standard Google image sizing suffixes (never query params like ?sqp=...)
+    if ('googleusercontent.com' in url or 'ggpht.com' in url) and '?' not in url:
+        if _GOOGLE_IMG_SIZE_RE.search(url):
+            return _GOOGLE_IMG_SIZE_RE.sub('=w800-h800-p-l90-rj', url)
     return url
 
 
@@ -480,9 +604,9 @@ def get_high_res_banner(url):
         return ''
     if url.startswith('//'):
         url = 'https:' + url
-    if '=' in url and ('googleusercontent.com' in url or 'ggpht.com' in url):
-        base = url.split('=')[0]
-        return base + '=w1920-h800-p-l90-rj'
+    if ('googleusercontent.com' in url or 'ggpht.com' in url) and '?' not in url:
+        if _GOOGLE_IMG_SIZE_RE.search(url):
+            return _GOOGLE_IMG_SIZE_RE.sub('=w1920-h800-p-l90-rj', url)
     return url
 
 
@@ -555,86 +679,146 @@ def _run_parallel(tasks, timeout=12):
     results = [None] * len(tasks)
     if not tasks:
         return results
-    with _cf.ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
-        futures = {pool.submit(t): i for i, t in enumerate(tasks)}
+    pool = _cf.ThreadPoolExecutor(max_workers=min(4, len(tasks)))
+    futures = {pool.submit(t): i for i, t in enumerate(tasks)}
+    try:
         for fut in _cf.as_completed(futures, timeout=timeout):
             idx = futures[fut]
             try:
                 results[idx] = fut.result()
             except Exception:
                 results[idx] = None
+    except _cf.TimeoutError:
+        # Collect anything that finished before timeout and leave slow tasks as None.
+        for fut, idx in futures.items():
+            if fut.done() and not fut.cancelled():
+                try:
+                    results[idx] = fut.result()
+                except Exception:
+                    results[idx] = None
+            else:
+                fut.cancel()
+    finally:
+        pool.shutdown(wait=False)
     return results
+
+
+def _extract_artist_hit(item):
+    """Extract (name, browse_id, raw_thumb) from a ytmusicapi artist or Top result dict."""
+    if not isinstance(item, dict):
+        return '', None, ''
+    name = item.get('artist') or item.get('title') or ''
+    browse_id = item.get('browseId')
+    # Top result artist cards store name/id inside item['artists'][0] rather than
+    # top-level 'artist'/'browseId'.
+    if not name or not browse_id:
+        artists_list = item.get('artists') or []
+        if artists_list and isinstance(artists_list[0], dict):
+            name = name or artists_list[0].get('name') or ''
+            browse_id = browse_id or artists_list[0].get('id')
+    thumbs = item.get('thumbnails') or []
+    raw_thumb = thumbs[-1].get('url') if thumbs else ''
+    return name, browse_id, raw_thumb
 
 
 def _search_artists(yt, q):
     """Artist search across three complementary lookups, run in parallel.
 
-    All three are needed: the plain query catches exact matches, the songs
-    lookup is what actually surfaces Cyrillic and indie artists whose channel
-    doesn't rank, and the artists filter fills in the rest.
+    All three are needed: the plain query catches exact Top Result matches,
+    the artists filter returns real channel avatars/logos and browseIds, and
+    the songs lookup surfaces Cyrillic and indie artists whose channel doesn't
+    rank directly.
     """
     def general():
         return yt.search(q)
 
-    def from_songs():
-        return yt.search(q, filter='songs')[:15]
-
     def artists_filter():
         return yt.search(q, filter='artists')
 
-    gen_results, song_results, filter_results = _run_parallel(
-        [general, from_songs, artists_filter])
+    def from_songs():
+        return yt.search(q, filter='songs')[:15]
+
+    gen_results, filter_results, song_results = _run_parallel(
+        [general, artists_filter, from_songs])
 
     mapped = []
-    seen_names = set()
+    by_key = {}
+    allow_ai = _query_requests_ai(q)
 
-    def add(name, browse_id, raw_thumb):
+    def add(name, browse_id, raw_thumb, is_real_avatar=False):
         if not name:
             return
-        key = name.casefold()
-        if key in seen_names:
+        if not allow_ai and _is_ai_music('', name):
             return
-        seen_names.add(key)
-        mapped.append({
+        clean_name = _strip_artist_suffix(name)
+        key = _fold_text(clean_name) or name.casefold()
+        raw_thumb = raw_thumb or ''
+        hi_thumb = get_high_res_avatar(raw_thumb) if raw_thumb else ''
+        placeholder = _is_placeholder_avatar(raw_thumb)
+
+        existing = by_key.get(key)
+        if existing is not None:
+            # Upgrade an existing entry (e.g. discovered from a song) when a real
+            # channel browseId or real artist logo arrives.
+            if browse_id and (not existing['id'] or not (str(existing['id']).startswith('UC') or str(existing['id']).startswith('MP'))):
+                existing['id'] = browse_id
+            if is_real_avatar and hi_thumb and not placeholder:
+                if not existing.get('_realAvatar') or _is_placeholder_avatar(existing.get('thumbnailFallback')):
+                    existing['thumbnail'] = hi_thumb
+                    existing['thumbnailFallback'] = raw_thumb
+                    existing['_realAvatar'] = True
+            elif not existing.get('thumbnail') and hi_thumb:
+                existing['thumbnail'] = hi_thumb
+                existing['thumbnailFallback'] = raw_thumb
+            return
+
+        entry = {
             'id': browse_id or name,
             'name': name,
-            'thumbnail': get_high_res_avatar(raw_thumb),
+            'thumbnail': hi_thumb,
+            'thumbnailFallback': raw_thumb,
             'type': 'artist',
-        })
+            '_realAvatar': bool(is_real_avatar and hi_thumb and not placeholder),
+        }
+        by_key[key] = entry
+        mapped.append(entry)
 
+    # 1. General search Top Result / artist cards (real artist logos + browseIds)
     for r in (gen_results or []):
         if r.get('resultType') == 'artist':
-            thumbs = r.get('thumbnails') or []
-            add(r.get('artist') or r.get('title') or '',
-                r.get('browseId'),
-                thumbs[-1].get('url') if thumbs else '')
+            name, bid, thumb = _extract_artist_hit(r)
+            add(name, bid, thumb, is_real_avatar=True)
 
+    # 2. Dedicated artists filter (real artist logos + browseIds) BEFORE songs!
+    for a in (filter_results or []):
+        name, bid, thumb = _extract_artist_hit(a)
+        add(name, bid, thumb, is_real_avatar=True)
+
+    # 3. Song-derived artists (catches Cyrillic/indie/regional artists without
+    #    ranking artist cards; uses song cover only if no real avatar exists)
     for song in (song_results or []):
         thumbs = song.get('thumbnails') or []
         thumb = thumbs[-1].get('url') if thumbs else ''
         for a in (song.get('artists') or []):
-            add(a.get('name'), a.get('id'), thumb)
+            add(a.get('name'), a.get('id'), thumb, is_real_avatar=False)
 
-    for a in (filter_results or []):
-        thumbs = a.get('thumbnails') or []
-        add(a.get('artist') or a.get('title') or '',
-            a.get('browseId'),
-            thumbs[-1].get('url') if thumbs else '')
-
-    # Rank: exact match, then prefix, then substring, then the rest.
-    q_clean = q.casefold().strip()
+    # Rank using diacritic-folded text: exact match, prefix, substring, then rest.
+    q_clean = _fold_text(q)
 
     def _artist_rank(item):
-        n = (item.get('name') or '').casefold().strip()
+        n = _fold_text(_strip_artist_suffix(item.get('name') or ''))
+        has_real = 0 if item.get('_realAvatar') else 1
         if n == q_clean:
-            return 0
+            return (0, has_real)
         if n.startswith(q_clean):
-            return 1
-        if q_clean in n:
-            return 2
-        return 3
+            return (1, has_real)
+        if q_clean and q_clean in n:
+            return (2, has_real)
+        return (3, has_real)
 
     mapped.sort(key=_artist_rank)
+    for item in mapped:
+        item.pop('_realAvatar', None)
     return mapped
 
 
@@ -648,14 +832,18 @@ def _search_songs(yt, q):
     almost always duplicates.
     """
     primary = yt.search(q, filter='songs')
+    allow_ai = _query_requests_ai(q)
 
     seen_ids = set()
     mapped = []
     for song in (primary or []):
         vid = song.get('videoId')
         if vid and vid not in seen_ids:
+            mapped_item = _map_yt_song(song)
+            if not allow_ai and _is_ai_music(mapped_item.get('title', ''), mapped_item.get('channel', {}).get('name', '')):
+                continue
             seen_ids.add(vid)
-            mapped.append(_map_yt_song(song))
+            mapped.append(mapped_item)
 
     if len(mapped) >= 8:
         return mapped
@@ -668,13 +856,17 @@ def _search_songs(yt, q):
         for song in (batch or []):
             vid = song.get('videoId')
             if vid and vid not in seen_ids:
+                mapped_item = _map_yt_song(song)
+                if not allow_ai and _is_ai_music(mapped_item.get('title', ''), mapped_item.get('channel', {}).get('name', '')):
+                    continue
                 seen_ids.add(vid)
-                mapped.append(_map_yt_song(song))
+                mapped.append(mapped_item)
     return mapped
 
 
 def _search_piped_fallback(q, search_type):
     """Piped fallback used when ytmusicapi is unavailable or errors out."""
+    allow_ai = _query_requests_ai(q)
     if search_type == 'artists':
         resp = http_requests.get(
             'https://api.piped.private.coffee/search',
@@ -682,15 +874,18 @@ def _search_piped_fallback(q, search_type):
             timeout=10,
         )
         resp.raise_for_status()
-        return [
-            {
+        out_artists = []
+        for item in resp.json().get('items', []):
+            name = item.get('name', '')
+            if not allow_ai and _is_ai_music('', name):
+                continue
+            out_artists.append({
                 'id': (item.get('url') or '').split('/')[-1],
-                'name': item.get('name', ''),
+                'name': name,
                 'thumbnail': item.get('thumbnail', ''),
                 'type': 'artist',
-            }
-            for item in resp.json().get('items', [])
-        ]
+            })
+        return out_artists
 
     resp = http_requests.get(
         'https://api.piped.private.coffee/search',
@@ -703,8 +898,11 @@ def _search_piped_fallback(q, search_type):
     for item in resp.json().get('items', []):
         vid = extract_video_id(item.get('url', ''))
         if vid and vid not in seen_ids:
+            mapped_item = map_piped_item(item)
+            if not allow_ai and _is_ai_music(mapped_item.get('title', ''), mapped_item.get('channel', {}).get('name', '')):
+                continue
             seen_ids.add(vid)
-            results.append(map_piped_item(item))
+            results.append(mapped_item)
     return results
 
 
@@ -869,6 +1067,21 @@ INNERTUBE_CLIENTS = [
 ]
 
 
+def _probe_range(content_length):
+    """Range header for a 1-byte liveness probe beyond the 1 MB PO-token gate."""
+    try:
+        size = int(content_length or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size <= 0:
+        pos = 1536 * 1024
+    elif size > 1100 * 1024:
+        pos = min(size - 1, 1536 * 1024)
+    else:
+        pos = 0  # the whole file sits inside the ungated first MB
+    return 'bytes=%d-%d' % (pos, pos)
+
+
 def resolve_innertube_stream(video_id):
     """Direct Innertube resolution (~0.2-0.6s), avoiding a much slower yt-dlp call.
 
@@ -911,17 +1124,25 @@ def resolve_innertube_stream(video_id):
             chosen = audio_streams[0]
             chosen_url = chosen.get('url')
 
-            # Validate that stream URL is reachable and does not return 403 Forbidden
+            # Validate that stream URL is reachable and does not return 403 Forbidden.
+            # Request only 1 byte and close the socket immediately so we don't leak
+            # connections or pull megabytes of audio during a liveness probe.
+            # The byte is taken past the first MB: URLs issued without a PO
+            # token serve the first ~1 MB and then 403, so probing byte 0
+            # passed them and playback died a minute into every song.
             try:
-                chk = http_requests.get(
+                with http_requests.get(
                     chosen_url,
-                    headers={'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)'},
+                    headers={
+                        'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
+                        'Range': _probe_range(chosen.get('contentLength')),
+                    },
                     stream=True,
-                    timeout=2.0
-                )
-                if chk.status_code != 200:
-                    dlog('  innertube:%s stream check failed HTTP %s' % (label, chk.status_code))
-                    continue
+                    timeout=2.5
+                ) as chk:
+                    if chk.status_code not in (200, 206):
+                        dlog('  innertube:%s stream check failed HTTP %s' % (label, chk.status_code))
+                        continue
             except Exception as e_chk:
                 dlog('  innertube:%s stream check error: %s' % (label, e_chk))
                 continue
@@ -958,9 +1179,10 @@ def get_ytdlp_instance():
                     'skip_download': True,
                     'nocheckcertificate': True,
                     'socket_timeout': 6,
-                    'extractor_args': {
-                        'youtube': {'player_client': ['android']}
-                    },
+                    # No player_client override: yt-dlp's own default set tracks
+                    # YouTube's client gating release by release. Pinning
+                    # `android` now only yields format 18 (360p video with
+                    # 96 kbps AAC), while the defaults return opus 251.
                 }
                 _ytdlp_singleton = yt_dlp.YoutubeDL(ydl_opts)
             except Exception as e:
@@ -1031,14 +1253,18 @@ def _resolve_stream_url_uncached(video_id, force_refresh=False):
             url = info.get('url')
             if not url:
                 return
-            chk = http_requests.get(
+            with http_requests.get(
                 url,
-                headers={'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)'},
+                headers={
+                    'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
+                    'Range': _probe_range(info.get('filesize')),
+                },
                 stream=True,
-                timeout=3.0)
-            if chk.status_code != 200:
-                dlog('  yt-dlp android stream check failed HTTP %s' % chk.status_code)
-                return
+                timeout=3.0
+            ) as chk:
+                if chk.status_code not in (200, 206):
+                    dlog('  yt-dlp android stream check failed HTTP %s' % chk.status_code)
+                    return
             # Surface the muxed fallback in diagnostics so a quality
             # regression is visible rather than silent.
             if info.get('vcodec') not in (None, 'none'):
@@ -1054,7 +1280,9 @@ def _resolve_stream_url_uncached(video_id, force_refresh=False):
     def _start_ytdlp_after_head_start():
         # Head start length: long enough that a healthy Innertube resolution
         # finishes first, short enough that a failing one doesn't add latency.
-        if not ytdlp_started.wait(timeout=1.5):
+        # Innertube's clients are increasingly gated (LOGIN_REQUIRED, PO-token
+        # 403s), so yt-dlp is now the usual winner and starts almost at once.
+        if not ytdlp_started.wait(timeout=0.5):
             ytdlp_started.set()
             _ytdlp_resolve()
 
@@ -1124,13 +1352,17 @@ def _resolve_stream_url_uncached(video_id, force_refresh=False):
                         )
                         url = info.get('url')
                         if url:
-                            chk = http_requests.get(
+                            with http_requests.get(
                                 url,
-                                headers={'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)'},
+                                headers={
+                                    'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
+                                    'Range': _probe_range(info.get('filesize')),
+                                },
                                 stream=True,
                                 timeout=3.0
-                            )
-                            if chk.status_code == 200:
+                            ) as chk:
+                                status_ok = chk.status_code in (200, 206)
+                            if status_ok:
                                 chosen_fmt = '%s/%s/%s' % (
                                     info.get('format_id'), info.get('ext'),
                                     info.get('acodec'))
@@ -1213,6 +1445,8 @@ def api_stream():
     refresh = request.args.get('refresh') == '1' or request.args.get('nocache') == '1'
     if not video_id:
         return jsonify({'error': 'Query parameter id is required'}), 400
+    if not _is_valid_video_id(video_id):
+        return jsonify({'error': 'Invalid video id'}), 400
 
     stream_url, source, chosen_fmt, is_hit = resolve_stream_url(video_id, force_refresh=refresh)
 
@@ -1240,8 +1474,9 @@ _PREFETCH_SLOTS = _threading.Semaphore(3)
 @app.route('/api/prefetch')
 @rate_limited('prefetch')
 def api_prefetch():
-    video_ids = request.args.get('ids', '').split(',')
-    clean_ids = [vid.strip() for vid in video_ids if vid.strip()][:5]
+    raw_ids = request.args.get('ids') or request.args.get('id') or ''
+    video_ids = raw_ids.split(',')
+    clean_ids = [vid.strip() for vid in video_ids if _is_valid_video_id(vid.strip())][:5]
     if not clean_ids:
         return jsonify({'ok': False, 'message': 'No valid ids'}), 400
 
@@ -1299,8 +1534,10 @@ def api_debug_push():
 
 @app.route('/api/artist')
 @rate_limited('metadata')
-@cached_json(ARTIST_CACHE, lambda: 'artist::%s::%s' % (
-    request.args.get('id', '').strip(), request.args.get('all', '')))
+@cached_json(ARTIST_CACHE, lambda: 'artist::%s::%s::%s' % (
+    request.args.get('id', '').strip(),
+    _fold_text(request.args.get('name', '')),
+    request.args.get('all', '')))
 def api_artist():
     artist_id = request.args.get('id', '').strip()
     # The client knows the artist's display name from the track it navigated
@@ -1308,19 +1545,21 @@ def api_artist():
     # YouTube Music artist channel (see below).
     hint_name = request.args.get('name', '').strip()
     view_all = request.args.get('all') == '1'
+    if not artist_id and not hint_name:
+        return jsonify({'error': 'Query parameter id or name is required'}), 400
     if not artist_id:
-        return jsonify({'error': 'Query parameter id is required'}), 400
+        artist_id = hint_name
 
     try:
         yt = get_ytmusic()
 
         c_id = artist_id
         artist_data = None
-        # Avatar taken from an artist *search* hit. Search results carry the real
-        # channel avatar for practically every artist, whereas get_artist only
-        # works for official YouTube Music artist channels — so this is the
-        # picture we fall back to before ever resorting to album art.
+        # Avatar taken from an artist *search* hit. Search results carry a real
+        # square channel logo/portrait for practically every artist, whereas
+        # get_artist thumbnails are often wide banners or missing for non-official channels.
         search_avatar = ''
+        raw_avatar_fallback = ''
 
         is_channel_id = artist_id.startswith('UC') or artist_id.startswith('MP')
 
@@ -1329,33 +1568,37 @@ def api_artist():
             try:
                 artist_data = yt.get_artist(artist_id)
             except Exception as e:
-                # Very common: the id came from a plain YouTube uploader channel
-                # (the Piped/Invidious path builds artistId from uploaderUrl),
-                # which has no musicImmersiveHeaderRenderer. Previously this left
-                # the whole response empty — no name, no avatar, no songs.
                 dlog(f"yt.get_artist({artist_id}) error: {e}")
                 artist_data = None
 
-        # Resolve by name whenever the id lookup gave us nothing. This used to be
-        # skipped for UC/MP ids, which is exactly when it is needed most.
+        # Resolve by name whenever the id lookup gave us nothing.
         if not artist_data:
             query_name = hint_name or ('' if is_channel_id else artist_id)
             if query_name:
                 try:
                     search_results = yt.search(query_name, filter='artists')
-                    q_norm = query_name.lower().strip()
+                    q_norm = _fold_text(_strip_artist_suffix(query_name))
                     matched = None
-                    for a in search_results:
-                        a_name = (a.get('artist') or a.get('title') or '').lower().strip()
-                        if q_norm == a_name or q_norm in a_name or a_name in q_norm:
+                    # Exact folded match first, then prefix/substring
+                    for a in (search_results or []):
+                        a_name_raw, a_bid, _ = _extract_artist_hit(a)
+                        a_norm = _fold_text(_strip_artist_suffix(a_name_raw))
+                        if a_norm and a_norm == q_norm:
                             matched = a
                             break
+                    if matched is None:
+                        for a in (search_results or []):
+                            a_name_raw, _, _ = _extract_artist_hit(a)
+                            a_norm = _fold_text(_strip_artist_suffix(a_name_raw))
+                            if a_norm and (q_norm in a_norm or a_norm in q_norm):
+                                matched = a
+                                break
                     if matched is None and search_results:
                         matched = search_results[0]
                     if matched:
-                        if matched.get('thumbnails'):
-                            search_avatar = matched.get('thumbnails')[-1].get('url') or ''
-                        matched_id = matched.get('browseId')
+                        _, matched_id, matched_thumb = _extract_artist_hit(matched)
+                        if matched_thumb and not _is_placeholder_avatar(matched_thumb):
+                            search_avatar = matched_thumb
                         if matched_id:
                             c_id = matched_id
                             try:
@@ -1367,6 +1610,7 @@ def api_artist():
                     dlog(f"yt search/get_artist fallback error: {e}")
 
         songs = []
+        seen_vids = set()
         top_albums = []
         singles = []
         # Never fall back to the raw id here: for a channel id that would put
@@ -1375,117 +1619,228 @@ def api_artist():
         artist_name = hint_name or ('' if is_channel_id else artist_id)
         avatar_url = ''
         banner_url = ''
+        songs_browse_id = None
+        albums_browse_id = None
+        albums_params = None
+        singles_browse_id = None
+        singles_params = None
+
+        def _append_song(s, fallback_artist):
+            vid = s.get('videoId')
+            if not vid or vid in seen_vids:
+                return
+            s_artists = s.get('artists') or []
+            s_artist_name = (s_artists[0].get('name') if s_artists and isinstance(s_artists[0], dict) else '') or fallback_artist
+            s_title = s.get('title') or ''
+            if _is_ai_music(s_title, s_artist_name):
+                return
+            seen_vids.add(vid)
+            thumbs = s.get('thumbnails') or []
+            thumb = thumbs[-1].get('url') if thumbs else ''
+            s_artist_id = (s_artists[0].get('id') if s_artists and isinstance(s_artists[0], dict) else None) or c_id
+            songs.append({
+                'id': vid,
+                'title': s_title,
+                'url': f"https://music.youtube.com/watch?v={vid}",
+                'thumbnail': thumb,
+                'durationRaw': s.get('duration') or '',
+                'durationInSec': s.get('duration_seconds') or 0,
+                'views': s.get('views') or '',
+                'artistId': s_artist_id,
+                'channel': {'name': s_artist_name or fallback_artist}
+            })
 
         if artist_data:
             artist_name = artist_data.get('name') or artist_name
-            if artist_data.get('thumbnails'):
-                raw_thumb = artist_data.get('thumbnails')[-1].get('url')
-                avatar_url = get_high_res_avatar(raw_thumb)
-                banner_url = get_high_res_banner(raw_thumb)
+            thumbs = artist_data.get('thumbnails') or []
+            if thumbs:
+                raw_banner = thumbs[-1].get('url') or ''
+                # Prefer a square-ish thumbnail for the circular avatar if present,
+                # otherwise upgrade the artist image cleanly.
+                raw_av = raw_banner
+                for th in reversed(thumbs):
+                    w = th.get('width') or 0
+                    h = th.get('height') or 0
+                    u = th.get('url') or ''
+                    if u and not _is_placeholder_avatar(u) and w and h and abs(w - h) <= max(w, h) * 0.25:
+                        raw_av = u
+                        break
+                if raw_av and not _is_placeholder_avatar(raw_av):
+                    raw_avatar_fallback = raw_av
+                    avatar_url = get_high_res_avatar(raw_av)
+                if raw_banner and not _is_placeholder_avatar(raw_banner):
+                    banner_url = get_high_res_banner(raw_banner)
 
-            raw_songs = artist_data.get('songs', {}).get('results', [])
-            for s in raw_songs:
-                songs.append({
-                    'id': s.get('videoId'),
-                    'title': s.get('title'),
-                    'url': f"https://music.youtube.com/watch?v={s.get('videoId')}",
-                    'thumbnail': s.get('thumbnails')[-1].get('url') if s.get('thumbnails') else '',
-                    'durationRaw': s.get('duration') or '',
-                    'durationInSec': s.get('duration_seconds') or 0,
-                    'views': s.get('views') or '',
-                    'artistId': c_id,
-                    'channel': {'name': artist_name}
-                })
+            songs_sec = artist_data.get('songs') or {}
+            songs_browse_id = songs_sec.get('browseId')
+            for s in (songs_sec.get('results') or []):
+                _append_song(s, artist_name)
 
-            raw_albums = artist_data.get('albums', {}).get('results', [])
-            for a in raw_albums[:10]:
+            albums_sec = artist_data.get('albums') or {}
+            albums_browse_id = albums_sec.get('browseId')
+            albums_params = albums_sec.get('params')
+            raw_albums = albums_sec.get('results') or []
+            for a in (raw_albums if view_all else raw_albums[:12]):
+                a_thumbs = a.get('thumbnails') or []
                 top_albums.append({
                     'id': a.get('browseId'),
                     'name': a.get('title'),
-                    'thumbnail': a.get('thumbnails')[-1].get('url') if a.get('thumbnails') else '',
+                    'thumbnail': a_thumbs[-1].get('url') if a_thumbs else '',
                     'year': a.get('year') or '',
                     'type': 'Album'
                 })
 
-            raw_singles = artist_data.get('singles', {}).get('results', [])
-            for a in raw_singles[:10]:
+            singles_sec = artist_data.get('singles') or {}
+            singles_browse_id = singles_sec.get('browseId')
+            singles_params = singles_sec.get('params')
+            raw_singles = singles_sec.get('results') or []
+            for a in (raw_singles if view_all else raw_singles[:12]):
+                a_thumbs = a.get('thumbnails') or []
                 singles.append({
                     'id': a.get('browseId'),
                     'name': a.get('title'),
-                    'thumbnail': a.get('thumbnails')[-1].get('url') if a.get('thumbnails') else '',
+                    'thumbnail': a_thumbs[-1].get('url') if a_thumbs else '',
                     'year': a.get('year') or '',
                     'type': 'Single'
                 })
 
-        # Extra songs & albums search (for indie artists, Cyrillic names, or when user clicks 'View All Music')
-        if len(songs) < 5 or view_all or not artist_data:
+        # Fetch the artist's FULL songs catalog via YouTube Music's songs playlist
+        # (get_artist only returns Top 5 songs!) in parallel with optional avatar
+        # / full discography lookups.
+        bg_tasks = []
+        bg_labels = []
+
+        if songs_browse_id:
+            # Always load full catalog (up to 150 songs) when view_all is requested,
+            # and also pre-load up to 100 songs on default view so all artist songs
+            # are actually available right away!
+            song_limit = 200 if view_all else 100
+            bg_labels.append('songs_playlist')
+            bg_tasks.append(lambda bid=songs_browse_id, lim=song_limit: yt.get_playlist(bid, limit=lim))
+
+        if not avatar_url and not search_avatar and artist_name:
+            bg_labels.append('avatar_search')
+            bg_tasks.append(lambda qn=artist_name: yt.search(qn, filter='artists'))
+
+        if view_all and albums_browse_id and albums_params:
+            bg_labels.append('all_albums')
+            bg_tasks.append(lambda bid=albums_browse_id, prm=albums_params: yt.get_artist_albums(bid, prm, limit=50))
+
+        if view_all and singles_browse_id and singles_params:
+            bg_labels.append('all_singles')
+            bg_tasks.append(lambda bid=singles_browse_id, prm=singles_params: yt.get_artist_albums(bid, prm, limit=50))
+
+        if bg_tasks:
+            bg_results = _run_parallel(bg_tasks, timeout=12)
+            for label, res in zip(bg_labels, bg_results):
+                if not res:
+                    continue
+                if label == 'songs_playlist' and isinstance(res, dict):
+                    for s in (res.get('tracks') or []):
+                        _append_song(s, artist_name)
+                elif label == 'avatar_search' and isinstance(res, list):
+                    n_norm = _fold_text(_strip_artist_suffix(artist_name))
+                    for a in res:
+                        a_name_raw, a_bid, a_thumb = _extract_artist_hit(a)
+                        a_norm = _fold_text(_strip_artist_suffix(a_name_raw))
+                        if a_thumb and not _is_placeholder_avatar(a_thumb):
+                            if (a_bid and a_bid == c_id) or (a_norm and (n_norm == a_norm or n_norm in a_norm or a_norm in n_norm)):
+                                search_avatar = a_thumb
+                                break
+                elif label == 'all_albums' and isinstance(res, list):
+                    seen_alb = {a.get('id') for a in top_albums if a.get('id')}
+                    for a in res:
+                        aid = a.get('browseId')
+                        if aid and aid not in seen_alb:
+                            seen_alb.add(aid)
+                            a_thumbs = a.get('thumbnails') or []
+                            top_albums.append({
+                                'id': aid,
+                                'name': a.get('title'),
+                                'thumbnail': a_thumbs[-1].get('url') if a_thumbs else '',
+                                'year': a.get('year') or '',
+                                'type': 'Album'
+                            })
+                elif label == 'all_singles' and isinstance(res, list):
+                    seen_sng = {a.get('id') for a in singles if a.get('id')}
+                    for a in res:
+                        aid = a.get('browseId')
+                        if aid and aid not in seen_sng:
+                            seen_sng.add(aid)
+                            a_thumbs = a.get('thumbnails') or []
+                            singles.append({
+                                'id': aid,
+                                'name': a.get('title'),
+                                'thumbnail': a_thumbs[-1].get('url') if a_thumbs else '',
+                                'year': a.get('year') or '',
+                                'type': 'Single'
+                            })
+
+        # Extra songs search (for indie/non-official/Cyrillic/regional artists without
+        # a songs browseId, or when the playlist returned few songs)
+        if len(songs) < 10 or (view_all and not songs_browse_id) or not artist_data:
             try:
-                # Searching songs for a raw "UC..." id returns nothing useful, so
-                # only fall back to the id when it is actually a name.
                 search_query = artist_name or ('' if is_channel_id else artist_id)
                 if not search_query:
                     raise ValueError('no usable artist name to search songs for')
                 extra_songs = yt.search(search_query, filter='songs')
-                seen_vids = {s['id'] for s in songs}
-                for s in extra_songs:
+                match_norms = {
+                    n for n in (
+                        _fold_text(_strip_artist_suffix(search_query)),
+                        _fold_text(_strip_artist_suffix(hint_name)),
+                    ) if n
+                }
+                for s in (extra_songs or []):
                     vid = s.get('videoId')
                     if not vid or vid in seen_vids:
                         continue
-                    artists = [art.get('name', '') for art in s.get('artists', [])]
-                    if not artists or any(search_query.lower() in art.lower() for art in artists) or search_query.lower() in s.get('title', '').lower():
-                        seen_vids.add(vid)
-                        thumb = s.get('thumbnails')[-1].get('url') if s.get('thumbnails') else ''
-                        if not avatar_url and thumb:
-                            avatar_url = get_high_res_avatar(thumb)
-                            banner_url = get_high_res_banner(thumb)
-                        s_artist_name = s.get('artists', [{}])[0].get('name') if s.get('artists') else artist_name
-                        songs.append({
-                            'id': vid,
-                            'title': s.get('title'),
-                            'url': f"https://music.youtube.com/watch?v={vid}",
-                            'thumbnail': thumb,
-                            'durationRaw': s.get('duration') or '',
-                            'durationInSec': s.get('duration_seconds') or 0,
-                            'views': s.get('views') or '',
-                            'artistId': c_id,
-                            'channel': {'name': s_artist_name or artist_name}
-                        })
+                    s_artists = s.get('artists') or []
+                    artist_id_match = any(
+                        isinstance(art, dict) and art.get('id') and art.get('id') == c_id
+                        for art in s_artists
+                    )
+                    artist_name_match = any(
+                        isinstance(art, dict) and any(
+                            mn in _fold_text(_strip_artist_suffix(art.get('name', '')))
+                            or _fold_text(_strip_artist_suffix(art.get('name', ''))) in mn
+                            for mn in match_norms
+                            if _fold_text(_strip_artist_suffix(art.get('name', '')))
+                        )
+                        for art in s_artists
+                    )
+                    title_folded = _fold_text(s.get('title', ''))
+                    title_match = any(mn in title_folded for mn in match_norms)
+                    if not s_artists or artist_id_match or artist_name_match or title_match:
+                        _append_song(s, artist_name)
             except Exception as e_extra:
                 dlog(f"Extra artist songs query failed: {e_extra}")
 
-        # Prefer a real channel avatar over album art. Search results carry one
-        # for nearly every artist, including the ones get_artist can't parse;
-        # without this step anyone short of an official artist channel got their
-        # album cover (or nothing) shown as their profile picture.
-        if not avatar_url and not search_avatar and artist_name:
-            try:
-                for a in yt.search(artist_name, filter='artists'):
-                    a_name = (a.get('artist') or a.get('title') or '').lower().strip()
-                    n_norm = artist_name.lower().strip()
-                    if (n_norm == a_name or n_norm in a_name or a_name in n_norm) and a.get('thumbnails'):
-                        search_avatar = a.get('thumbnails')[-1].get('url') or ''
-                        break
-            except Exception as e_av:
-                dlog(f"artist avatar search failed: {e_av}")
-
+        # Prefer a real channel avatar over album art.
         if not avatar_url and search_avatar:
+            raw_avatar_fallback = search_avatar
             avatar_url = get_high_res_avatar(search_avatar)
-            banner_url = get_high_res_banner(search_avatar)
+            if not banner_url:
+                banner_url = get_high_res_banner(search_avatar)
 
         # Last resort only: the top song's cover art.
         if not avatar_url and songs:
-            avatar_url = get_high_res_avatar(songs[0].get('thumbnail'))
-            banner_url = get_high_res_banner(songs[0].get('thumbnail'))
+            song_thumb = songs[0].get('thumbnail') or ''
+            if song_thumb:
+                raw_avatar_fallback = song_thumb
+                avatar_url = get_high_res_avatar(song_thumb)
+                if not banner_url:
+                    banner_url = get_high_res_banner(song_thumb)
 
-        # If still no albums and no artist_data, try searching albums
-        if not top_albums:
+        # If still no albums, try searching albums by artist name
+        if not top_albums and artist_name:
             try:
                 album_results = yt.search(artist_name, filter='albums')
-                for a in album_results[:8]:
+                for a in (album_results or [])[:8]:
+                    a_thumbs = a.get('thumbnails') or []
                     top_albums.append({
                         'id': a.get('browseId'),
                         'name': a.get('title'),
-                        'thumbnail': a.get('thumbnails')[-1].get('url') if a.get('thumbnails') else '',
+                        'thumbnail': a_thumbs[-1].get('url') if a_thumbs else '',
                         'year': a.get('year') or '',
                         'type': 'Album'
                     })
@@ -1499,10 +1854,12 @@ def api_artist():
             'id': c_id,
             'name': artist_name or hint_name or 'Unknown Artist',
             'avatar': avatar_url,
+            'avatarFallback': raw_avatar_fallback,
             'banner': banner_url,
             'thumbnail': avatar_url,
             'thumbnails': [{'url': banner_url}, {'url': avatar_url}] if (banner_url or avatar_url) else [],
             'songs': songs,
+            'hasMoreSongs': bool(songs_browse_id and not view_all),
             'topAlbums': top_albums,
             'singles': singles,
         })
@@ -1511,7 +1868,7 @@ def api_artist():
         print("ytmusicapi artist fetch failed, falling back to legacy:", e)
         # LEGACY/Piped FALLBACK
         songs = []
-        artist_name = ''
+        artist_name = hint_name or ''
         avatar_url = ''
         c_id = artist_id
 
@@ -1519,7 +1876,7 @@ def api_artist():
             channel_data = None
             if artist_id.startswith('UC') or artist_id.startswith('MP'):
                 resp = http_requests.get(
-                    f'https://api.piped.private.coffee/channel/{artist_id}',
+                    f'https://api.piped.private.coffee/channel/{urllib.parse.quote(artist_id, safe="")}',
                     timeout=10,
                 )
                 if resp.status_code == 200:
@@ -1536,24 +1893,24 @@ def api_artist():
                         channel_url = items[0].get('url', '')
                         c_id = channel_url.split('/')[-1]
                         resp2 = http_requests.get(
-                            f'https://api.piped.private.coffee/channel/{c_id}',
+                            f'https://api.piped.private.coffee/channel/{urllib.parse.quote(c_id, safe="")}',
                             timeout=10,
                         )
                         if resp2.status_code == 200:
                             channel_data = resp2.json()
 
             if channel_data:
-                artist_name = channel_data.get('name', '')
+                artist_name = channel_data.get('name', '') or artist_name
                 avatar_url = channel_data.get('avatarUrl', '')
                 c_id = channel_data.get('id', c_id)
                 related = channel_data.get('relatedStreams', [])
                 for item in related:
-                    if item.get('duration', 0) > 0 and len(songs) < 30:
+                    if item.get('duration', 0) > 0 and len(songs) < 50:
                         songs.append(map_piped_item(item))
         except Exception as e_piped:
             print("Piped artist fetch failed:", e_piped)
 
-        if not songs:
+        if not songs and _is_valid_video_id(c_id):
             try:
                 import yt_dlp
                 url = f"https://www.youtube.com/channel/{c_id}"
@@ -1570,7 +1927,7 @@ def api_artist():
                     if thumbnails:
                         avatar_url = thumbnails[-1].get('url', '')
                     for entry in info.get('entries', []):
-                        if not entry or len(songs) >= 30:
+                        if not entry or len(songs) >= 50:
                             continue
                         vid = entry.get('id', '')
                         duration = entry.get('duration', 0)
@@ -1590,11 +1947,18 @@ def api_artist():
         if not songs and not artist_name:
             return jsonify({'error': 'Artist not found or has no songs'}), 404
 
+        hi_av = get_high_res_avatar(avatar_url) if avatar_url else ''
+        hi_bn = get_high_res_banner(avatar_url) if avatar_url else ''
         return jsonify({
             'id': c_id,
-            'name': artist_name,
-            'thumbnails': [{'url': avatar_url}] if avatar_url else [],
+            'name': artist_name or 'Unknown Artist',
+            'avatar': hi_av,
+            'avatarFallback': avatar_url,
+            'banner': hi_bn,
+            'thumbnail': hi_av,
+            'thumbnails': [{'url': hi_av}] if hi_av else [],
             'songs': songs,
+            'hasMoreSongs': False,
             'topAlbums': [],
             'singles': [],
         })
@@ -1612,23 +1976,31 @@ def api_album():
     album_id = request.args.get('id', '').strip()
     if not album_id:
         return jsonify({'error': 'Query parameter id is required'}), 400
+    if not _ALBUM_ID_RE.match(album_id):
+        return jsonify({'error': 'Invalid album id'}), 400
 
     try:
         yt = get_ytmusic()
 
         album = yt.get_album(album_id)
 
+        album_artists = album.get('artists') or []
+        fallback_artist_obj = album_artists[0] if (album_artists and isinstance(album_artists[0], dict)) else {}
+        fallback_artist_name = fallback_artist_obj.get('name') or (album.get('artist') if isinstance(album.get('artist'), str) else 'Unknown Artist')
+        fallback_artist_id = fallback_artist_obj.get('id')
+
         songs = []
         raw_tracks = album.get('tracks', [])
         for t in raw_tracks:
-            t_artists = t.get('artists', [])
-            artist_name = t_artists[0].get('name') if t_artists else album.get('artist', {}).get('name', 'Unknown Artist')
-            artist_id = t_artists[0].get('id') if t_artists else album.get('artist', {}).get('id')
+            t_artists = t.get('artists') or []
+            artist_name = t_artists[0].get('name') if (t_artists and isinstance(t_artists[0], dict)) else fallback_artist_name
+            artist_id = t_artists[0].get('id') if (t_artists and isinstance(t_artists[0], dict)) else fallback_artist_id
+            t_thumbs = t.get('thumbnails') or album.get('thumbnails') or []
             songs.append({
                 'id': t.get('videoId'),
                 'title': t.get('title'),
                 'url': f"https://music.youtube.com/watch?v={t.get('videoId')}",
-                'thumbnail': t.get('thumbnails')[-1].get('url') if t.get('thumbnails') else (album.get('thumbnails')[-1].get('url') if album.get('thumbnails') else ''),
+                'thumbnail': t_thumbs[-1].get('url') if t_thumbs else '',
                 'durationRaw': t.get('duration') or '',
                 'durationInSec': t.get('duration_seconds') or 0,
                 'artistId': artist_id,
@@ -1672,13 +2044,10 @@ def api_album():
         except Exception as e_piped:
             print("Piped album fetch failed:", e_piped)
 
-        if not songs:
+        if not songs and _ALBUM_ID_RE.match(album_id):
             try:
                 import yt_dlp
-                if album_id.startswith('http'):
-                    url = album_id
-                else:
-                    url = f"https://www.youtube.com/playlist?list={album_id}"
+                url = f"https://www.youtube.com/playlist?list={album_id}"
                 ydl_opts = {
                     'extract_flat': True,
                     'quiet': True,
@@ -1742,22 +2111,36 @@ def api_lyrics():
 
     synced = None
     plain = None
+    clean_artist = _strip_artist_suffix(artist)
+    clean_track = re.sub(
+        r'\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyrics?|hd|4k|remastered|feat\.?[^\)\]]*|ft\.?[^\)\]]*)[\)\]]',
+        '', track, flags=re.IGNORECASE
+    ).strip() or track
 
     try:
-        # Step 1: lrclib exact match ΓÇö best source, provides time-synced lyrics.
-        try:
-            resp = http_requests.get(
-                'https://lrclib.net/api/get',
-                params={'track_name': track, 'artist_name': artist},
-                headers=LRCLIB_HEADERS,
-                timeout=6,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                synced = data.get('syncedLyrics') or synced
-                plain = data.get('plainLyrics') or plain
-        except Exception:
-            pass
+        # Step 1: lrclib exact match — best source, provides time-synced lyrics.
+        # Try cleaned title/artist if the raw YouTube title missed (e.g. "(Official Video)" or " - Topic").
+        tried_pairs = []
+        for t_cand, a_cand in ((track, artist), (clean_track, clean_artist)):
+            pair = (t_cand.casefold(), a_cand.casefold())
+            if pair in tried_pairs or not t_cand or not a_cand:
+                continue
+            tried_pairs.append(pair)
+            try:
+                resp = http_requests.get(
+                    'https://lrclib.net/api/get',
+                    params={'track_name': t_cand, 'artist_name': a_cand},
+                    headers=LRCLIB_HEADERS,
+                    timeout=6,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    synced = data.get('syncedLyrics') or synced
+                    plain = data.get('plainLyrics') or plain
+                    if synced or plain:
+                        break
+            except Exception:
+                pass
 
         # Step 2: keyless fallback for plain lyrics (lyrics.ovh). Keeps lyrics
         # working when lrclib is down or has no match, and returns quickly.
@@ -1765,7 +2148,8 @@ def api_lyrics():
             try:
                 resp = http_requests.get(
                     'https://api.lyrics.ovh/v1/%s/%s' % (
-                        urllib.parse.quote(artist), urllib.parse.quote(track)),
+                        urllib.parse.quote(clean_artist or artist),
+                        urllib.parse.quote(clean_track or track)),
                     timeout=6,
                 )
                 if resp.status_code == 200:
@@ -1774,12 +2158,12 @@ def api_lyrics():
                 pass
 
         # Step 3: lrclib search as a last resort (looser match) for songs whose
-        # exact title/artist didn't hit above.
+        # exact title/artist didn't hit above (great for international/Cyrillic tracks).
         if not synced and not plain:
             try:
                 resp = http_requests.get(
                     'https://lrclib.net/api/search',
-                    params={'q': f'{track} {artist}'},
+                    params={'q': f'{clean_track} {clean_artist}'},
                     headers=LRCLIB_HEADERS,
                     timeout=6,
                 )
@@ -1943,7 +2327,8 @@ def api_recommendations():
 @app.route('/api/radio')
 @rate_limited('metadata')
 @cached_json(RADIO_CACHE, lambda: 'radio::%s::%s' % (
-    request.args.get('id', '').strip(), request.args.get('title', '').strip().casefold()))
+    (request.args.get('id') or request.args.get('videoId') or '').strip(),
+    request.args.get('title', '').strip().casefold()))
 def api_radio():
     """Return ~10 genre/style-similar tracks for continuous autoplay.
 
@@ -1961,6 +2346,8 @@ def api_radio():
 
     if not video_id:
         return jsonify({'error': 'Query parameter id is required'}), 400
+    if not _is_valid_video_id(video_id):
+        return jsonify({'error': 'Invalid video id'}), 400
 
     seen_ids = set()
     if video_id:
@@ -2007,6 +2394,8 @@ def api_radio():
             t_artists = t.get('artists', [])
             t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
             t_artist_id = t_artists[0].get('id') if t_artists else None
+            if _is_ai_music(t_title, t_artist):
+                continue
 
             # Deduplication by smart fingerprint
             t_fp = get_song_fingerprint(t_title, t_artist)
@@ -2070,6 +2459,8 @@ def api_radio():
                     s_artists = song.get('artists', [])
                     s_artist = s_artists[0].get('name') if s_artists else 'Unknown Artist'
                     s_id = s_artists[0].get('id') if s_artists else None
+                    if _is_ai_music(s_title, s_artist):
+                        continue
 
                     s_fp = get_song_fingerprint(s_title, s_artist)
                     s_norm = normalize_song_title(s_title)
@@ -2119,6 +2510,8 @@ def api_radio():
                                 if vid and vid not in seen_ids and item.get('duration', 0) > 0:
                                     item_title = item.get('title', '')
                                     item_artist = item.get('uploaderName', '')
+                                    if _is_ai_music(item_title, item_artist):
+                                        continue
                                     i_fp = get_song_fingerprint(item_title, item_artist)
                                     i_norm = normalize_song_title(item_title)
                                     if i_fp in seen_fingerprints or i_norm in seen_fingerprints:
@@ -2199,7 +2592,9 @@ def _basic_recommendations_fallback(artist_names):
 
 @app.route('/api/home-recommendations')
 @rate_limited('metadata')
-@cached_json(HOME_CACHE, lambda: 'home::%s' % request.args.get('artistNames', '').strip().casefold()[:200])
+@cached_json(HOME_CACHE, lambda: None if request.args.get('refresh') == '1' else 'home::%s::%s' % (
+    request.args.get('seedIds', '').strip()[:120],
+    request.args.get('artistNames', '').strip().casefold()[:200]))
 def api_home_recommendations():
     """Default, no-API-key recommendations for the home "For You" feed.
 
@@ -2236,6 +2631,8 @@ def api_home_recommendations():
                         s_title = song.get('title', '')
                         s_artists = song.get('artists', [])
                         s_artist = s_artists[0].get('name') if s_artists else 'Unknown Artist'
+                        if _is_ai_music(s_title, s_artist):
+                            continue
                         s_fp = get_song_fingerprint(s_title, s_artist)
                         if s_fp in seen_fingerprints:
                             continue
@@ -2282,6 +2679,8 @@ def api_home_recommendations():
                                     if vid and vid not in seen_ids and item.get('duration', 0) > 0:
                                         item_title = item.get('title', '')
                                         item_artist = item.get('uploaderName', '')
+                                        if _is_ai_music(item_title, item_artist):
+                                            continue
                                         i_fp = get_song_fingerprint(item_title, item_artist)
                                         if i_fp in seen_fingerprints:
                                             continue
@@ -2320,6 +2719,8 @@ def api_home_recommendations():
                 t_title = t.get('title', '') or ''
                 t_artists = t.get('artists', [])
                 t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
+                if _is_ai_music(t_title, t_artist):
+                    continue
                 t_fp = get_song_fingerprint(t_title, t_artist)
                 if t_fp in seen_fingerprints:
                     continue
@@ -2370,6 +2771,8 @@ def api_home_recommendations():
                                     if vid and vid not in seen_ids and item.get('duration', 0) > 0:
                                         item_title = item.get('title', '')
                                         item_artist = item.get('uploaderName', '')
+                                        if _is_ai_music(item_title, item_artist):
+                                            continue
                                         i_fp = get_song_fingerprint(item_title, item_artist)
                                         if i_fp in seen_fingerprints:
                                             continue
@@ -2391,18 +2794,21 @@ def api_home_recommendations():
 
 
 @app.route('/api/ai-recommend')
+@rate_limited('metadata')
 def api_ai_recommend():
     artist_names_raw = request.args.get('artistNames', '').strip()
     if not artist_names_raw:
         return jsonify([])
 
-    artist_names = [n.strip() for n in artist_names_raw.split(',') if n.strip()]
+    artist_names = [n.strip() for n in artist_names_raw.split(',') if n.strip()][:8]
 
-    # Prefer the user's own key (entered in Settings and passed by the client).
-    # Fall back to a server-side key only if one is configured in the
-    # environment. When neither exists, AI recommendations are simply off ΓÇö the
-    # default /api/home-recommendations feed covers everyone without a key.
-    api_key = request.args.get('apiKey', '').strip() or os.environ.get('GEMINI_API_KEY', '').strip()
+    # Prefer X-Gemini-Key header (avoids leaking key in URLs/logs), with
+    # query-param fallback for compatibility.
+    api_key = (
+        (request.headers.get('X-Gemini-Key') or '').strip()
+        or request.args.get('apiKey', '').strip()
+        or os.environ.get('GEMINI_API_KEY', '').strip()
+    )
 
     if not api_key:
         return jsonify([])
@@ -2410,17 +2816,21 @@ def api_ai_recommend():
     try:
         prompt = (
             f"Based on these artists: {', '.join(artist_names)}, "
-            "recommend 20 songs by different artists that a fan would enjoy. "
+            "recommend 15 songs by different artists that a fan would enjoy. "
             "Return ONLY a JSON array where each item has 'artist' and 'song' keys. "
             "No markdown, no explanation, just the JSON array."
         )
 
         gemini_resp = http_requests.post(
-            f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}',
+            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
+            headers={
+                'Content-Type': 'application/json',
+                'x-goog-api-key': api_key,
+            },
             json={
                 'contents': [{'parts': [{'text': prompt}]}],
             },
-            timeout=30,
+            timeout=25,
         )
         gemini_resp.raise_for_status()
         gemini_data = gemini_resp.json()
@@ -2437,35 +2847,51 @@ def api_ai_recommend():
         text = re.sub(r'\s*```$', '', text.strip())
 
         recommendations = json.loads(text)
-        results = []
-        seen_ids = set()
+        if not isinstance(recommendations, list):
+            recommendations = []
 
-        for rec in recommendations:
-            artist = rec.get('artist', '')
-            song = rec.get('song', '')
+        yt = get_ytmusic()
+
+        def _lookup_rec(rec):
+            artist = (rec.get('artist') or '').strip()
+            song = (rec.get('song') or '').strip()
             if not artist or not song:
-                continue
+                return None
+            q = f'{song} {artist}'
             try:
-                search_q = f'{song} {artist}'
+                hits = yt.search(q, filter='songs')
+                if hits:
+                    return _map_yt_song(hits[0])
+            except Exception:
+                pass
+            try:
                 resp = http_requests.get(
                     'https://api.piped.private.coffee/search',
-                    params={'q': search_q, 'filter': 'music_songs'},
-                    timeout=8,
+                    params={'q': q, 'filter': 'music_songs'},
+                    timeout=6,
                 )
-                resp.raise_for_status()
-                items = resp.json().get('items', [])
-                if items:
-                    mapped = map_piped_item(items[0])
-                    if mapped['id'] and mapped['id'] not in seen_ids:
-                        seen_ids.add(mapped['id'])
-                        results.append(mapped)
+                if resp.status_code == 200:
+                    items = resp.json().get('items', [])
+                    if items:
+                        return map_piped_item(items[0])
             except Exception:
-                continue
+                pass
+            return None
+
+        tasks = [lambda r=rec: _lookup_rec(r) for rec in recommendations[:15] if isinstance(rec, dict)]
+        looked_up = _run_parallel(tasks, timeout=18)
+
+        results = []
+        seen_ids = set()
+        for mapped in looked_up:
+            if mapped and mapped.get('id') and mapped['id'] not in seen_ids:
+                seen_ids.add(mapped['id'])
+                results.append(mapped)
 
         return jsonify(results)
 
-    except Exception as e:
-        # Fall back to basic recommendations on any error
+    except Exception:
+        # Fall back to basic recommendations on any error (never leak API key in logs)
         results = _basic_recommendations_fallback(artist_names)
         return jsonify(results)
 
@@ -2475,34 +2901,52 @@ def api_ai_recommend():
 # Saves user playlists, liked songs, recently played, and custom theme config
 # to internal disk storage to survive WebView updates, scheme changes, and cache wipes.
 # ---------------------------------------------------------------------------
+_user_data_lock = _threading.Lock()
+_MAX_USER_DATA_BYTES = 15 * 1024 * 1024  # 15 MB cap (covers base64 wallpapers)
+
+
+def _atomic_write_json(path, payload):
+    tmp_path = f"{path}.{os.getpid()}.{_threading.get_ident()}.tmp"
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
 def _get_user_data_path():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base_dir, 'vamus_user_data.json')
+    return os.path.join(DATA_DIR, 'vamus_user_data.json')
 
 @app.route('/api/user/data', methods=['GET'])
 def api_get_user_data():
     path = _get_user_data_path()
-    if os.path.exists(path):
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return jsonify({'ok': True, 'data': data})
-        except Exception as e:
-            dlog(f"USER DATA read error: {e}")
+    with _user_data_lock:
+        if os.path.exists(path):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return jsonify({'ok': True, 'data': data})
+            except Exception as e:
+                dlog(f"USER DATA read error: {e}")
     return jsonify({'ok': True, 'data': {}})
 
 @app.route('/api/user/sync', methods=['POST'])
 def api_sync_user_data():
     try:
-        data = request.get_json(force=True) or {}
+        if request.content_length and request.content_length > _MAX_USER_DATA_BYTES:
+            return jsonify({'ok': False, 'error': 'Payload too large'}), 413
+        data = request.get_json(force=True, silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'ok': False, 'error': 'Invalid JSON object'}), 400
         path = _get_user_data_path()
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with _user_data_lock:
+            _atomic_write_json(path, data)
         dlog(f"USER DATA saved to disk: {len(data.get('playlists', []))} playlists, {len(data.get('likedSongs', []))} liked songs")
         return jsonify({'ok': True})
     except Exception as e:
         dlog(f"USER DATA save error: {e}")
-        return jsonify({'ok': False, 'error': str(e)}), 500
+        return jsonify({'ok': False, 'error': 'Failed to save user data'}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -2510,10 +2954,11 @@ def api_sync_user_data():
 # Downloads tracks to local storage so users can play them offline on travels.
 # Includes metadata registry, streaming file server, public export, and deletion.
 # ---------------------------------------------------------------------------
-DOWNLOADS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'downloads')
+DOWNLOADS_DIR = os.path.join(DATA_DIR, 'downloads')
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 DOWNLOADS_META_PATH = os.path.join(DOWNLOADS_DIR, 'metadata.json')
 _downloads_lock = _threading.Lock()
+_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MB safety cap per track
 
 
 def _load_downloads_metadata():
@@ -2521,7 +2966,9 @@ def _load_downloads_metadata():
         if os.path.exists(DOWNLOADS_META_PATH):
             try:
                 with open(DOWNLOADS_META_PATH, 'r', encoding='utf-8') as f:
-                    return json.load(f)
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
             except Exception:
                 pass
         return {}
@@ -2530,8 +2977,7 @@ def _load_downloads_metadata():
 def _save_downloads_metadata(meta):
     with _downloads_lock:
         try:
-            with open(DOWNLOADS_META_PATH, 'w', encoding='utf-8') as f:
-                json.dump(meta, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(DOWNLOADS_META_PATH, meta)
         except Exception as e:
             dlog(f"DOWNLOADS META save error: {e}")
 
@@ -2541,6 +2987,8 @@ def api_get_downloads():
     meta = _load_downloads_metadata()
     valid_list = []
     for vid, track_info in list(meta.items()):
+        if not _is_valid_video_id(vid):
+            continue
         filepath = os.path.join(DOWNLOADS_DIR, f"{vid}.mp3")
         if os.path.exists(filepath):
             valid_list.append(track_info)
@@ -2549,7 +2997,9 @@ def api_get_downloads():
 
 @app.route('/api/downloads/audio/<video_id>')
 def api_serve_downloaded_audio(video_id):
-    clean_id = re.sub(r'[^a-zA-Z0-9_-]', '', video_id)
+    clean_id = re.sub(r'[^a-zA-Z0-9_-]', '', video_id or '')
+    if not clean_id:
+        return jsonify({'error': 'Invalid track id'}), 400
     filename = f"{clean_id}.mp3"
     filepath = os.path.join(DOWNLOADS_DIR, filename)
     if os.path.exists(filepath):
@@ -2565,12 +3015,15 @@ def api_download_track():
     title = (request.args.get('title') or body.get('title') or 'Unknown Track').strip()
     artist = (request.args.get('artist') or body.get('artist') or 'Unknown Artist').strip()
     thumbnail = (request.args.get('thumbnail') or body.get('thumbnail') or '').strip()
-    duration = int(request.args.get('durationInSec') or body.get('durationInSec') or 0)
-
-    if not video_id:
-        return jsonify({'ok': False, 'error': 'Missing track id'}), 400
+    try:
+        duration = int(request.args.get('durationInSec') or body.get('durationInSec') or 0)
+    except (ValueError, TypeError):
+        duration = 0
 
     clean_id = re.sub(r'[^a-zA-Z0-9_-]', '', video_id)
+    if not clean_id or len(clean_id) > 64:
+        return jsonify({'ok': False, 'error': 'Invalid or missing track id'}), 400
+
     filename = f"{clean_id}.mp3"
     filepath = os.path.join(DOWNLOADS_DIR, filename)
 
@@ -2600,26 +3053,24 @@ def api_download_track():
         dlog(f"DOWNLOAD FAIL id={clean_id} (could not resolve stream URL)")
         return jsonify({'ok': False, 'error': 'Could not resolve audio stream URL'}), 502
 
-    # 2. Download audio stream to file
+    # 2. Download audio stream to file with size cap
     download_success = False
     written_bytes = 0
     temp_path = os.path.join(DOWNLOADS_DIR, f"{clean_id}_{int(_time.time()*1000)}.tmp")
 
     try:
-        req = http_requests.get(stream_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, stream=True, timeout=30, allow_redirects=True)
-        if req.status_code == 200:
-            with open(temp_path, 'wb') as f:
-                for chunk in req.iter_content(chunk_size=65536):
-                    if chunk:
-                        f.write(chunk)
-                        written_bytes += len(chunk)
-                f.flush()
-            if written_bytes > 5000:
-                download_success = True
-        try:
-            req.close()
-        except Exception:
-            pass
+        with http_requests.get(stream_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, stream=True, timeout=30, allow_redirects=True) as req:
+            if req.status_code == 200:
+                with open(temp_path, 'wb') as f:
+                    for chunk in req.iter_content(chunk_size=65536):
+                        if chunk:
+                            written_bytes += len(chunk)
+                            if written_bytes > _MAX_DOWNLOAD_BYTES:
+                                raise ValueError('Download exceeds size limit')
+                            f.write(chunk)
+                    f.flush()
+                if written_bytes > 5000:
+                    download_success = True
     except Exception as e:
         dlog(f"DOWNLOAD requests stream error: {e}")
 
@@ -2634,8 +3085,10 @@ def api_download_track():
                         chunk = resp.read(65536)
                         if not chunk:
                             break
-                        f.write(chunk)
                         written_bytes += len(chunk)
+                        if written_bytes > _MAX_DOWNLOAD_BYTES:
+                            raise ValueError('Download exceeds size limit')
+                        f.write(chunk)
                     f.flush()
             if written_bytes > 5000:
                 download_success = True
@@ -2652,21 +3105,18 @@ def api_download_track():
         return jsonify({'ok': False, 'error': 'Downloaded audio file is invalid'}), 502
 
     try:
-        if os.path.exists(filepath):
-            try:
-                os.remove(filepath)
-            except Exception:
-                pass
-        shutil.move(temp_path, filepath)
+        os.replace(temp_path, filepath)
 
         # Try copying to Android public Music/Downloads folder if accessible
         try:
             pub_dir = '/storage/emulated/0/Download/Vamus'
             os.makedirs(pub_dir, exist_ok=True)
-            safe_name = re.sub(r'[\\/*?:"<>|]', '', f"{artist} - {title}.mp3")
-            pub_path = os.path.join(pub_dir, safe_name)
-            shutil.copyfile(filepath, pub_path)
-            dlog(f"DOWNLOAD copied to public storage: {pub_path}")
+            raw_base = re.sub(r'[\x00-\x1f\\/*?:"<>|]', '', f"{artist} - {title}").strip(' .')[:120]
+            safe_name = (raw_base or clean_id) + '.mp3'
+            pub_path = safe_join(pub_dir, safe_name)
+            if pub_path:
+                shutil.copyfile(filepath, pub_path)
+                dlog(f"DOWNLOAD copied to public storage: {pub_path}")
         except Exception:
             pass
 
@@ -2690,17 +3140,17 @@ def api_download_track():
 
     except Exception as e:
         dlog(f"DOWNLOAD FAIL id={clean_id} err={e}")
-        return jsonify({'ok': False, 'error': str(e)}), 500
+        return jsonify({'ok': False, 'error': 'Download failed'}), 500
 
 
 @app.route('/api/downloads/delete', methods=['POST'])
 def api_delete_download():
     body = request.get_json(silent=True) or {}
     video_id = (body.get('id') or request.args.get('id') or '').strip()
-    if not video_id:
-        return jsonify({'ok': False, 'error': 'Missing track id'}), 400
-
     clean_id = re.sub(r'[^a-zA-Z0-9_-]', '', video_id)
+    if not clean_id or len(clean_id) > 64:
+        return jsonify({'ok': False, 'error': 'Invalid or missing track id'}), 400
+
     filename = f"{clean_id}.mp3"
     filepath = os.path.join(DOWNLOADS_DIR, filename)
 
@@ -2895,9 +3345,55 @@ def api_cache_maintenance():
 # Run
 # ---------------------------------------------------------------------------
 
+def _watch_parent_process(pid):
+    """Exit when the process that spawned us is gone.
+
+    Only used by the desktop shell, which passes VAMUS_PARENT_PID. On Android
+    the backend lives inside the app process and there is nothing to watch.
+
+    Without this, force-quitting Electron (Task Manager, a crash, a killed
+    terminal during development) orphans this server: Windows does not
+    propagate a kill to child processes. The orphan keeps its port and keeps
+    the library file open, and the next launch then has a second writer racing
+    it over vamus_user_data.json.
+    """
+    if os.name == 'nt':
+        # os.kill(pid, 0) is NOT a liveness probe on Windows -- it maps to
+        # TerminateProcess and would kill the very parent we are checking on.
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x0
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if not handle:
+            os._exit(0)          # already gone before we got started
+        while True:
+            # 0 timeout: signalled means the parent has exited.
+            if kernel32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0:
+                break
+            _time.sleep(2)
+    else:
+        while True:
+            try:
+                os.kill(int(pid), 0)
+            except OSError:
+                break
+            _time.sleep(2)
+
+    dlog('parent process %s exited -- shutting down' % pid)
+    # os._exit, not sys.exit: werkzeug is serving on other threads and would
+    # otherwise keep the process (and the port) alive.
+    os._exit(0)
+
+
 def start_server(host='127.0.0.1', port=5000):
     """Starts the Flask server safely for Chaquopy on Android."""
     try:
+        parent_pid = os.environ.get('VAMUS_PARENT_PID')
+        if parent_pid:
+            _threading.Thread(
+                target=_watch_parent_process, args=(parent_pid,), daemon=True
+            ).start()
         # Pre-warm the expensive singletons in the background so the first
         # search and the first song don't pay their construction cost.
         _threading.Thread(target=get_ytdlp_instance, daemon=True).start()
@@ -2925,5 +3421,8 @@ def _prewarm_ytmusic():
 
 
 if __name__ == '__main__':
-    start_server(host='0.0.0.0', port=5000)
+    # The desktop shell picks a free port and passes it in; a bare `python
+    # app.py` still serves on 0.0.0.0:5000 exactly as before.
+    start_server(host=os.environ.get('VAMUS_HOST', '0.0.0.0'),
+                 port=int(os.environ.get('VAMUS_PORT', '5000')))
 

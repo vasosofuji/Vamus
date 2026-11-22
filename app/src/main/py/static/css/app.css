@@ -301,7 +301,8 @@ a { color: inherit; text-decoration: none; }
   position: relative;
   overflow: hidden;
   border-radius: var(--radius-sm);
-  animation: fadeUp 0.3s ease-out forwards;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 58px;
   -webkit-tap-highlight-color: transparent;
 }
 .track-row-content {
@@ -449,7 +450,14 @@ a { color: inherit; text-decoration: none; }
 }
 .progress-fill {
   height: 100%; background: var(--primary-color);
-  border-radius: 2px; width: 0%; transition: width 0.1s linear, background-color 0.2s;
+  border-radius: 2px; width: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+  transition: transform 0.22s linear, background-color 0.2s;
+}
+.progress-track.scrubbing .progress-fill {
+  transition: none;
 }
 .progress-thumb {
   position: absolute;
@@ -797,16 +805,15 @@ a { color: inherit; text-decoration: none; }
 
 .touch-menu-card {
   width: 290px;
-  background: rgba(22, 22, 28, 0.88);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  background: rgba(24, 24, 30, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: 22px;
   padding: 16px;
   box-shadow: 0 24px 50px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.1);
-  transform: scale(0.78) translateY(12px);
+  transform: scale(0.86) translateY(12px);
   opacity: 0;
-  transition: transform 0.26s cubic-bezier(0.175, 0.885, 0.32, 1.25), opacity 0.2s ease;
+  will-change: transform, opacity;
+  transition: transform 0.24s cubic-bezier(0.175, 0.885, 0.32, 1.25), opacity 0.18s ease;
 }
 .touch-menu-overlay.active .touch-menu-card {
   transform: scale(1) translateY(0);
@@ -929,7 +936,6 @@ body.glass-subtle .glass-panel,
 body.glass-subtle .song-card,
 body.glass-subtle .artist-card,
 body.glass-subtle .album-card,
-body.glass-subtle .track-row,
 body.glass-subtle .sidebar,
 body.glass-subtle .player-bar,
 body.glass-subtle .bottom-nav,
@@ -946,7 +952,6 @@ body.glass-frosted .glass-panel,
 body.glass-frosted .song-card,
 body.glass-frosted .artist-card,
 body.glass-frosted .album-card,
-body.glass-frosted .track-row,
 body.glass-frosted .sidebar,
 body.glass-frosted .player-bar,
 body.glass-frosted .bottom-nav,
@@ -963,7 +968,6 @@ body.glass-clear .glass-panel,
 body.glass-clear .song-card,
 body.glass-clear .artist-card,
 body.glass-clear .album-card,
-body.glass-clear .track-row,
 body.glass-clear .sidebar,
 body.glass-clear .player-bar,
 body.glass-clear .bottom-nav,
@@ -974,6 +978,11 @@ body.glass-clear .modal-box {
   -webkit-backdrop-filter: blur(var(--glass-blur, 8px)) saturate(140%) !important;
   border: 1px solid rgba(255, 255, 255, 0.08) !important;
   box-shadow: 0 4px 20px 0 rgba(0, 0, 0, 0.2) !important;
+}
+
+/* Keep track rows translucent in glass mode without per-row backdrop-filter so scrolling stays 60fps */
+body[class*="glass-"] .track-row-content {
+  background: rgba(255, 255, 255, 0.05) !important;
 }
 
 /* Interactive Glass Card Hovers */
@@ -1060,8 +1069,9 @@ body[class*="glass-"] .track-row:hover {
 /* Lyrics overlay */
 .lyrics-overlay {
   position: fixed; inset: 0; z-index: 4100;
-  background: rgba(0,0,0,0.92); backdrop-filter: blur(30px);
+  background: rgba(0,0,0,0.92); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
   display: flex; flex-direction: column; align-items: center; justify-content: center;
+  animation: fadeInModal 0.2s ease-out;
 }
 .lyrics-close-btn {
   position: absolute; top: 1rem; right: 1rem;
@@ -1129,9 +1139,10 @@ body[class*="glass-"] .track-row:hover {
   inset: 0;
   background-size: cover;
   background-position: center;
-  filter: blur(65px) brightness(0.35) saturate(1.7);
-  transform: scale(1.15);
-  transition: background-image 0.6s ease-in-out, opacity 0.6s ease-in-out;
+  filter: blur(36px) brightness(0.38) saturate(1.6);
+  transform: scale(1.15) translateZ(0);
+  contain: strict;
+  will-change: transform;
 }
 
 .mobile-player-bg-gradient {
@@ -1648,8 +1659,11 @@ body.mobile-player-open .player-bar {
   .mini-player-progress-fill {
     height: 100%;
     background: var(--primary-color);
-    width: 0%;
-    transition: width 0.25s linear;
+    width: 100%;
+    transform-origin: left center;
+    transform: scaleX(0);
+    will-change: transform;
+    transition: transform 0.25s linear;
   }
 
   .player-center {
@@ -1883,12 +1897,21 @@ body.mobile-player-open .player-bar {
     overscroll-behavior: none !important;
     height: 100vh !important;
     height: 100dvh !important;
-    animation: slideUp 0.3s cubic-bezier(0.3, 0, 0.4, 1);
+    will-change: transform;
+    animation: slideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .mobile-player-overlay.closing {
+    animation: slideDown 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+    pointer-events: none;
   }
 
   @keyframes slideUp {
-    from { transform: translateY(100%); }
-    to { transform: translateY(0); }
+    from { transform: translate3d(0, 100%, 0); }
+    to { transform: translate3d(0, 0, 0); }
+  }
+  @keyframes slideDown {
+    from { transform: translate3d(0, 0, 0); opacity: 1; }
+    to { transform: translate3d(0, 100%, 0); opacity: 0.6; }
   }
 
   .mobile-player-content {
@@ -1966,15 +1989,14 @@ body.mobile-player-open .player-bar {
     border-bottom: none;
     border-top: 1px solid rgba(255, 255, 255, 0.08);
     padding: 16px 20px 32px;
-    background: rgba(24, 24, 24, 0.95);
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    animation: drawerSlideUp 0.3s cubic-bezier(0.25, 1, 0.5, 1);
+    background: rgba(24, 24, 28, 0.97);
+    will-change: transform;
+    animation: drawerSlideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   @keyframes drawerSlideUp {
-    from { transform: translateY(100%); }
-    to { transform: translateY(0); }
+    from { transform: translate3d(0, 100%, 0); }
+    to { transform: translate3d(0, 0, 0); }
   }
 }
 
@@ -2091,6 +2113,7 @@ body.mobile-player-open .player-bar {
   background: var(--bg-color);
   display: flex;
   flex-direction: column;
+  animation: popupSlideUp 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .queue-close-btn {
   position: absolute;
@@ -2273,9 +2296,7 @@ body.mobile-player-open .player-bar {
 }
 
 .modal-box {
-  background: rgba(24, 24, 28, 0.95);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
+  background: rgba(24, 24, 28, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: var(--radius-xl, 20px);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65), 0 0 1px rgba(255, 255, 255, 0.2);
@@ -2284,7 +2305,7 @@ body.mobile-player-open .player-bar {
   max-width: 420px;
   color: var(--text-primary);
   transform: scale(1);
-  animation: scaleInModal 0.25s cubic-bezier(0.25, 1, 0.5, 1);
+  animation: scaleInModal 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 @keyframes scaleInModal {
   from { transform: scale(0.92); opacity: 0; }

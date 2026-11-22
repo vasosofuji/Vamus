@@ -256,5 +256,132 @@ class TestMaintenance(unittest.TestCase):
             self.assertNotIn('dead', vamus.STREAM_URL_CACHE)
 
 
+class TestSecurityAndInternational(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        vamus.app.config['TESTING'] = True
+        cls.client = vamus.app.test_client()
+
+    def test_cors_blocks_untrusted_origins(self):
+        r = self.client.get('/api/health', headers={'Origin': 'https://evil.example.com'})
+        self.assertNotEqual(r.headers.get('Access-Control-Allow-Origin'), '*')
+        self.assertNotEqual(r.headers.get('Access-Control-Allow-Origin'), 'https://evil.example.com')
+
+    def test_cors_allows_local_origins(self):
+        for origin in ('http://localhost', 'capacitor://localhost', 'http://127.0.0.1:5000'):
+            r = self.client.get('/api/health', headers={'Origin': origin})
+            self.assertEqual(r.headers.get('Access-Control-Allow-Origin'), origin)
+
+    def test_invalid_ids_rejected(self):
+        self.assertEqual(self.client.get('/api/stream?id=../../etc/passwd').status_code, 400)
+        self.assertEqual(self.client.get('/api/album?id=http://169.254.169.254/latest').status_code, 400)
+        self.assertEqual(self.client.get('/api/radio?id=bad/id').status_code, 400)
+        self.assertEqual(self.client.post('/api/downloads/delete', json={'id': '!!!'}).status_code, 400)
+
+    def test_user_sync_rejects_non_object(self):
+        r = self.client.post('/api/user/sync', data='[1,2,3]', content_type='application/json')
+        self.assertEqual(r.status_code, 400)
+
+    def test_unicode_diacritic_folding(self):
+        self.assertEqual(vamus._fold_text('Đorđe Balašević'), 'dorde balasevic')
+        self.assertEqual(vamus._fold_text('Željko Joksimović'), 'zeljko joksimovic')
+        self.assertEqual(vamus._fold_text('Måneskin'), 'maneskin')
+        self.assertEqual(vamus._fold_text('Баста'), 'баста')
+        self.assertEqual(vamus._fold_text('宇多田ヒカル'), '宇多田ヒカル')
+
+    def test_high_res_avatar_preserves_query_urls(self):
+        gstatic = 'https://www.gstatic.com/youtube/media/ytm/images/artist_avatar@1200.png?sqp=abc&rs=xyz'
+        self.assertEqual(vamus.get_high_res_avatar(gstatic), gstatic)
+        lh3 = 'https://lh3.googleusercontent.com/abc=w60-h60-p-l90-rj'
+        self.assertEqual(vamus.get_high_res_avatar(lh3), 'https://lh3.googleusercontent.com/abc=w800-h800-p-l90-rj')
+
+    def test_extract_artist_hit_handles_top_result(self):
+        top = {
+            'category': 'Top result',
+            'resultType': 'artist',
+            'artists': [{'name': 'Daft Punk', 'id': 'UCRr1xG_2WIDs18a6cIiCxeA'}],
+            'thumbnails': [{'url': 'https://lh3.googleusercontent.com/x=w120-h120-p-l90-rj'}],
+        }
+        name, bid, thumb = vamus._extract_artist_hit(top)
+        self.assertEqual(name, 'Daft Punk')
+        self.assertEqual(bid, 'UCRr1xG_2WIDs18a6cIiCxeA')
+        self.assertTrue(thumb.startswith('https://lh3.googleusercontent.com/'))
+
+    def test_run_parallel_survives_timeout(self):
+        def fast():
+            return 'ok'
+        def slow():
+            time.sleep(2.0)
+            return 'late'
+        res = vamus._run_parallel([fast, slow], timeout=0.15)
+        self.assertEqual(res[0], 'ok')
+        self.assertIsNone(res[1])
+
+    def test_prefetch_accepts_ids_and_single_id_param(self):
+        vamus.set_cached_stream_url('dQw4w9WgXcQ', 'https://example.com/a', 'test', 'm4a')
+        vamus.set_cached_stream_url('kJQP7kiw5Fk', 'https://example.com/b', 'test', 'm4a')
+
+        r_multi = self.client.get('/api/prefetch?ids=dQw4w9WgXcQ,kJQP7kiw5Fk')
+        self.assertEqual(r_multi.status_code, 200)
+        self.assertEqual(r_multi.get_json().get('alreadyCached'), 2)
+
+        r_single = self.client.get('/api/prefetch?id=dQw4w9WgXcQ')
+        self.assertEqual(r_single.status_code, 200)
+        self.assertEqual(r_single.get_json().get('alreadyCached'), 1)
+
+        r_empty = self.client.get('/api/prefetch')
+        self.assertEqual(r_empty.status_code, 400)
+
+    def test_ai_music_filter_blocks_slop_preserves_real_artists(self):
+        # True positives — AI-generated music slop must be blocked
+        slop = [
+            ('Midnight Dreams (AI Cover)', 'Unknown'),
+            ('Suno AI Chill Beats', 'LoFi Bot'),
+            ('Sunset Boulevard - Made with AI', 'Creator'),
+            ('Udio Rock Mix', 'Random Channel'),
+            ('Voice AI Remix - Track', 'User'),
+            ('Original Track', 'Suno AI Records'),
+        ]
+        for title, artist in slop:
+            self.assertTrue(
+                vamus._is_ai_music(title, artist),
+                f'Expected AI music filter to block ({title!r}, {artist!r})',
+            )
+
+        # False-positive guard — real artists & titles must NOT be blocked
+        real = [
+            ('Story', 'AI'),
+            ('Amish Paradise', 'Weird Al Yankovic'),
+            ('Sexy Boy', 'Air'),
+            ('Pain', 'Three Days Grace'),
+            ('Brain Damage', 'Pink Floyd'),
+            ('Get Lucky', 'Daft Punk'),
+        ]
+        for title, artist in real:
+            self.assertFalse(
+                vamus._is_ai_music(title, artist),
+                f'Expected AI music filter to preserve ({title!r}, {artist!r})',
+            )
+
+        # Explicit user query bypass
+        self.assertTrue(vamus._query_requests_ai('suno ai beats'))
+        self.assertTrue(vamus._query_requests_ai('ai cover songs'))
+        self.assertFalse(vamus._query_requests_ai('daft punk'))
+        self.assertFalse(vamus._query_requests_ai('weird al yankovic'))
+
+    def test_artist_endpoint_accepts_name_without_id(self):
+        r_missing = self.client.get('/api/artist')
+        self.assertEqual(r_missing.status_code, 400)
+
+        import json
+        vamus.ARTIST_CACHE.set(
+            f"artist::::{vamus._fold_text('Daft Punk')}::",
+            json.dumps({'id': 'UCRr1xG', 'name': 'Daft Punk', 'avatar': '', 'songs': []}),
+        )
+        r_name_only = self.client.get('/api/artist?name=Daft+Punk')
+        self.assertEqual(r_name_only.status_code, 200)
+        self.assertEqual(r_name_only.get_json().get('name'), 'Daft Punk')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

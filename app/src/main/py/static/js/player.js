@@ -36,7 +36,7 @@ function pruneArtCache() {
 
 function normalizeSongTitle(title) {
     if (!title) return '';
-    let t = title.toLowerCase();
+    let t = String(title).normalize('NFKC').toLowerCase();
     const patterns = [
         /\((?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb)\)/gi,
         /\[(?:slowed\s*(?:\+|and|&)?\s*reverb|slowed|reverb)\]/gi,
@@ -59,13 +59,14 @@ function normalizeSongTitle(title) {
     for (const p of patterns) {
         t = t.replace(p, ' ');
     }
-    t = t.replace(/[^\w\s]/g, '');
+    // Preserve all Unicode letters/digits (Cyrillic, CJK, Arabic, Greek, accented Latin, etc.)
+    t = t.replace(/[^\p{L}\p{N}\s]/gu, '');
     return t.replace(/\s+/g, ' ').trim();
 }
 
 function getSongFingerprint(title, artist) {
     let normTitle = normalizeSongTitle(title);
-    const normArtist = ((artist || '')).toLowerCase().replace(/[^\w\s]/g, '').trim();
+    const normArtist = String(artist || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').trim();
     if (normArtist && normTitle.includes(normArtist)) {
         normTitle = normTitle.replace(normArtist, '').trim();
     }
@@ -149,8 +150,21 @@ const Player = {
             }
         }
         
-        // Start progress polling
+        // Start progress polling (skips work when tab/WebView is hidden)
+        this._lastNativeStateSyncMs = 0;
+        this._lastNativeSyncPlaying = null;
+        this._lastRenderedPct = -1;
+        this._lastRenderedCurText = '';
+        this._lastRenderedTotText = '';
+        this._lastRenderedMobCurText = '';
+        this._lastRenderedMobTotText = '';
         this.progressTimer = setInterval(() => this.updateProgress(), 250);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                this._lastNativeStateSyncMs = 0;
+                this.updateProgress();
+            }
+        });
         
         // Initial sync of playback context (like repeat/shuffle restored from localStorage)
         this._pushNextTrackToNative();
@@ -815,8 +829,14 @@ const Player = {
     },
     
     seekToTime(seconds) {
+        this._lastRenderedPct = -1;
+        this._lastNativeStateSyncMs = 0;
         if (window.AndroidMediaSession && typeof window.AndroidMediaSession.seekTo === 'function') {
             window.AndroidMediaSession.seekTo(Math.round(seconds * 1000));
+            if (typeof window.AndroidMediaSession.updatePlaybackState === 'function') {
+                const dur = typeof window.AndroidMediaSession.getDuration === 'function' ? window.AndroidMediaSession.getDuration() : 0;
+                window.AndroidMediaSession.updatePlaybackState(Store.isPlaying, Math.round(seconds * 1000), Math.round(dur));
+            }
         } else {
             const active = this._isCrossfading && this._crossfadeAudio ? this._crossfadeAudio : this.audio;
             if (active) active.currentTime = seconds;
@@ -854,7 +874,7 @@ const Player = {
     toggleShuffle() {
         Store.shuffle = !Store.shuffle;
         this._shuffleNextId = null;
-        Store.save();
+        Store.save('settings');
         const btn = document.getElementById('shuffle-btn');
         if (btn) btn.classList.toggle('active', Store.shuffle);
         const mobBtn = document.getElementById('mobile-shuffle-btn');
@@ -882,7 +902,7 @@ const Player = {
         const modes = ['none', 'all', 'one'];
         const idx = modes.indexOf(Store.repeat);
         Store.repeat = modes[(idx + 1) % 3];
-        Store.save();
+        Store.save('settings');
         this.updateRepeatUI();
         this._pushNextTrackToNative();
     },
@@ -1113,72 +1133,119 @@ const Player = {
     
     updateProgress() {
         if (!Store.currentTrack) return;
-        
+        // Skip DOM & bridge churn while the WebView is hidden (screen off / backgrounded).
+        // Native ExoPlayer + MediaSession drive lock-screen progress on their own.
+        if (document.hidden && !Store.crossfadeEnabled) return;
+
         let current = 0;
         let duration = 0;
-        
-        if (window.AndroidMediaSession && typeof window.AndroidMediaSession.getCurrentPosition === 'function') {
-            current = window.AndroidMediaSession.getCurrentPosition() / 1000;
-            duration = window.AndroidMediaSession.getDuration() / 1000;
+        let stateChanged = false;
+        const ams = window.AndroidMediaSession;
+        const hasNativePos = !!(ams && typeof ams.getCurrentPosition === 'function');
+
+        if (hasNativePos) {
             // Transport controls can pause or resume while this timer is
-            // throttled, so trust the player over our own last-known flag —
-            // otherwise the first tick after waking pushed a stale state and
-            // the notification flipped back to the wrong icon.
-            if (typeof window.AndroidMediaSession.isPlayingNative === 'function') {
-                const reallyPlaying = window.AndroidMediaSession.isPlayingNative();
+            // throttled, so trust the player over our own last-known flag.
+            if (typeof ams.isPlayingNative === 'function') {
+                const reallyPlaying = ams.isPlayingNative();
                 if (reallyPlaying !== Store.isPlaying) {
                     Store.isPlaying = reallyPlaying;
+                    stateChanged = true;
                     this.updatePlayButton();
                 }
             }
+            // While paused with no state change, avoid redundant bridge & DOM writes
+            if (!Store.isPlaying && !stateChanged && this._lastRenderedPct >= 0) {
+                return;
+            }
+            current = ams.getCurrentPosition() / 1000;
+            duration = ams.getDuration() / 1000;
         } else {
             if (!this.audio) return;
+            if (!Store.isPlaying && this._lastRenderedPct >= 0) return;
             const active = this._isCrossfading && this._crossfadeAudio ? this._crossfadeAudio : this.audio;
             current = active.currentTime || 0;
             duration = active.duration || 0;
         }
-        
+
         if (duration <= 0 && Store.currentTrack && Store.currentTrack.durationInSec) {
             duration = Store.currentTrack.durationInSec;
         }
 
-        if (window.AndroidMediaSession && typeof window.AndroidMediaSession.updatePlaybackState === 'function') {
-            const posMs = Math.round(current * 1000);
-            const durMs = Math.round(duration * 1000);
-            window.AndroidMediaSession.updatePlaybackState(Store.isPlaying, posMs, durMs);
+        // Android MediaSession extrapolates playback position automatically from
+        // (state, pos, speed=1.0, elapsedRealtime). Only sync over JNI when play
+        // state changes or every 4s for drift correction instead of 4x/second.
+        if (ams && typeof ams.updatePlaybackState === 'function') {
+            const now = Date.now();
+            if (stateChanged ||
+                this._lastNativeSyncPlaying !== Store.isPlaying ||
+                (Store.isPlaying && now - (this._lastNativeStateSyncMs || 0) >= 4000)) {
+                this._lastNativeStateSyncMs = now;
+                this._lastNativeSyncPlaying = Store.isPlaying;
+                ams.updatePlaybackState(Store.isPlaying, Math.round(current * 1000), Math.round(duration * 1000));
+            }
         }
-        
-        if (window._isScrubbing) return;
-        
-        const pct = duration > 0 ? (current / duration) * 100 : 0;
-        
-        const fill = document.getElementById('progress-fill');
-        if (fill) fill.style.width = pct + '%';
-        const thumb = document.getElementById('progress-thumb');
-        if (thumb) thumb.style.left = pct + '%';
-        
-        const miniFill = document.getElementById('mini-progress-fill');
-        if (miniFill) miniFill.style.width = pct + '%';
-        
-        const curEl = document.getElementById('current-time');
-        if (curEl) curEl.textContent = formatTime(current);
-        
-        const totEl = document.getElementById('total-time');
-        if (totEl && duration > 0) totEl.textContent = formatTime(duration);
-        
-        // Update mobile player progress too if visible
-        const mobFill = document.getElementById('mobile-progress-fill');
-        if (mobFill) mobFill.style.width = pct + '%';
-        const mobThumb = document.getElementById('mobile-progress-thumb');
-        if (mobThumb) mobThumb.style.left = pct + '%';
-        const mobCur = document.getElementById('mobile-current-time');
-        if (mobCur) mobCur.textContent = formatTime(current);
-        const mobTot = document.getElementById('mobile-total-time');
-        if (mobTot && duration > 0) mobTot.textContent = formatTime(duration);
-        
-        // Update lyrics if visible
-        if (window._lyricsData && window._lyricsData.length > 0) {
-            updateLyricsHighlight(current);
+
+        if (window._isScrubbing || document.hidden) {
+            // Still allow crossfade trigger below if hidden & crossfade enabled
+        } else {
+            const frac = duration > 0 ? Math.max(0, Math.min(1, current / duration)) : 0;
+            const pct = frac * 100;
+            const pctRounded = Math.round(pct * 20) / 20; // 0.05% precision
+            const curText = formatTime(current);
+            const totText = duration > 0 ? formatTime(duration) : '';
+
+            const isMobileOpen = document.body.classList.contains('mobile-player-open');
+
+            if (pctRounded !== this._lastRenderedPct) {
+                this._lastRenderedPct = pctRounded;
+                const scaleStr = `scaleX(${frac})`;
+
+                if (!isMobileOpen) {
+                    const miniFill = document.getElementById('mini-progress-fill');
+                    if (miniFill) miniFill.style.transform = scaleStr;
+                    if (window.innerWidth > 768) {
+                        const fill = document.getElementById('progress-fill');
+                        if (fill) fill.style.transform = scaleStr;
+                        const thumb = document.getElementById('progress-thumb');
+                        if (thumb) thumb.style.left = pct + '%';
+                    }
+                } else {
+                    const mobFill = document.getElementById('mobile-progress-fill');
+                    if (mobFill) mobFill.style.transform = scaleStr;
+                    const mobThumb = document.getElementById('mobile-progress-thumb');
+                    if (mobThumb) mobThumb.style.left = pct + '%';
+                }
+            }
+
+            if (!isMobileOpen && window.innerWidth > 768) {
+                if (curText !== this._lastRenderedCurText) {
+                    this._lastRenderedCurText = curText;
+                    const curEl = document.getElementById('current-time');
+                    if (curEl) curEl.textContent = curText;
+                }
+                if (totText && totText !== this._lastRenderedTotText) {
+                    this._lastRenderedTotText = totText;
+                    const totEl = document.getElementById('total-time');
+                    if (totEl) totEl.textContent = totText;
+                }
+            } else if (isMobileOpen) {
+                if (curText !== this._lastRenderedMobCurText) {
+                    this._lastRenderedMobCurText = curText;
+                    const mobCur = document.getElementById('mobile-current-time');
+                    if (mobCur) mobCur.textContent = curText;
+                }
+                if (totText && totText !== this._lastRenderedMobTotText) {
+                    this._lastRenderedMobTotText = totText;
+                    const mobTot = document.getElementById('mobile-total-time');
+                    if (mobTot) mobTot.textContent = totText;
+                }
+            }
+
+            // Update lyrics if visible
+            if (window._lyricsData && window._lyricsData.length > 0) {
+                updateLyricsHighlight(current);
+            }
         }
         
         // --- Crossfade trigger ---
@@ -1294,6 +1361,12 @@ const Player = {
         const infoPanel = document.getElementById('player-track-info');
         if (infoPanel && this._lastTrackId !== track.id) {
             this._lastTrackId = track.id;
+            this._lastRenderedPct = -1;
+            this._lastRenderedCurText = '';
+            this._lastRenderedTotText = '';
+            this._lastRenderedMobCurText = '';
+            this._lastRenderedMobTotText = '';
+            this._lastNativeStateSyncMs = 0;
             infoPanel.classList.remove('animate-song-change');
             void infoPanel.offsetWidth; // trigger reflow
             infoPanel.classList.add('animate-song-change');

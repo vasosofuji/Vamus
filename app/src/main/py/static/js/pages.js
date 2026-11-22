@@ -209,7 +209,7 @@ function renderTrackList(tracks, container, options = {}) {
             <div class="track-row-content" onclick="playTrackFromList('${listId}', ${i})">
                 <span class="col-index">${isPlaying ? '♫' : (i + 1)}</span>
                 <div class="col-title">
-                    <img class="row-thumb" src="${escapeAttr(getTrackThumbnail(track))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">
+                    <img class="row-thumb" src="${escapeAttr(getTrackThumbnail(track))}" loading="lazy" decoding="async" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">
                     <div class="row-text-group">
                         <span class="row-name">${escapeHtml(track.title || '')}</span>
                         ${artistName ? `<span class="row-artist-sub">${escapeHtml(artistName)}</span>` : ''}
@@ -220,7 +220,7 @@ function renderTrackList(tracks, container, options = {}) {
                     <button class="btn-icon like-btn ${liked ? 'active' : ''}" onclick="event.stopPropagation(); toggleRowLike(this, '${listId}', ${i})">${liked ? ICONS.heartFilled : ICONS.heart}</button>
                     ${showRemove ? `<button class="btn-icon danger" onclick="event.stopPropagation(); (${onRemove})(${escapeAttr(JSON.stringify(track.id))})">${ICONS.x}</button>` : ''}
                 </div>
-                <span class="col-time" style="${showViews && track.views ? 'font-size:0.8rem;color:var(--text-secondary);font-weight:600' : ''}">${timeOrViews}</span>
+                <span class="col-time" style="${showViews && track.views ? 'font-size:0.8rem;color:var(--text-secondary);font-weight:600' : ''}">${escapeHtml(timeOrViews)}</span>
             </div>
         </div>`;
     });
@@ -247,25 +247,55 @@ function prefetchStreams(ids) {
     } catch (e) {}
 }
 
-// Both coerce their input. They are called with values straight off API
-// responses, where a field can be null, a number, or missing entirely — and
-// escapeAttr in particular used to throw on anything that wasn't a string,
-// which aborted the whole render and left a blank page.
+// Pure-string HTML/attribute escaping (faster than creating a DOM node per call,
+// and escapes quotes too so escapeHtml is safe inside attribute values as well).
 function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = (str === null || str === undefined) ? '' : String(str);
-    return div.innerHTML;
-}
-
-function escapeAttr(str) {
     if (str === null || str === undefined) return '';
     return String(str)
         .replace(/&/g, '&amp;')
-        .replace(/'/g, '&#39;')
-        .replace(/"/g, '&quot;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
+
+function escapeAttr(str) {
+    return escapeHtml(str);
+}
+
+// Validate & sanitize a URL before placing it inside CSS url('...')
+function safeCssUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (!/^(?:https?:\/\/|data:image\/[a-zA-Z0-9+.-]+;base64,|\/|\.\/)/i.test(trimmed)) {
+        return '';
+    }
+    return trimmed.replace(/['"()\\\r\n]/g, '');
+}
+
+// Validate a CSS color value before interpolating into inline style="..."
+function safeCssColor(color, fallback = '') {
+    if (!color || typeof color !== 'string') return fallback;
+    const c = color.trim();
+    if (/^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|transparent)$/i.test(c)) {
+        return c;
+    }
+    return fallback;
+}
+
+// Two-tier image fallback: tries an optional raw/original URL before FALLBACK_IMG.
+function handleImgError(img) {
+    const fb = img.getAttribute('data-fallback');
+    if (fb && fb !== img.src) {
+        img.removeAttribute('data-fallback');
+        img.src = fb;
+        return;
+    }
+    img.onerror = null;
+    img.src = FALLBACK_IMG;
+}
+
+window._pageRenderSeq = 0;
 
 // ===== HOME PAGE =====
 function renderHomePage(container) {
@@ -285,11 +315,13 @@ function renderHomePage(container) {
             </a>`;
         }
         Store.playlists.forEach(pl => {
-            const coverBg = pl.coverImage
-                ? `background-image:url('${pl.coverImage}');background-size:cover;background-position:center;`
-                : (pl.customBgColor ? `background:linear-gradient(135deg,${pl.customBgColor},#7c3aed);` : '');
-            const coverContent = pl.coverImage ? '' : ICONS.music;
-            html += `<a class="quick-card playlist-card" href="#/playlist/${pl.id}">
+            const safeCover = safeCssUrl(pl.coverImage);
+            const safeBg = safeCssColor(pl.customBgColor);
+            const coverBg = safeCover
+                ? `background-image:url('${escapeAttr(safeCover)}');background-size:cover;background-position:center;`
+                : (safeBg ? `background:linear-gradient(135deg,${safeBg},#7c3aed);` : '');
+            const coverContent = safeCover ? '' : ICONS.music;
+            html += `<a class="quick-card playlist-card" href="#/playlist/${encodeURIComponent(pl.id)}">
                 <div class="quick-card-icon" style="${coverBg}">${coverContent}</div>
                 <div class="quick-card-text"><span>${escapeHtml(pl.name)}</span><small>${pluralize(pl.tracks.length, 'song')}</small></div>
             </a>`;
@@ -363,7 +395,9 @@ function renderHomePage(container) {
 
     // Fetch AI recs async — only when the user has configured a Gemini key
     if (hasSeeds && geminiKey && uniqueArtists.length > 0) {
-        fetchWithRetry(getApiUrl(`/api/ai-recommend?artistNames=${encodeURIComponent(uniqueArtists.join(','))}&apiKey=${encodeURIComponent(geminiKey)}`))
+        fetchWithRetry(getApiUrl(`/api/ai-recommend?artistNames=${encodeURIComponent(uniqueArtists.join(','))}`), {
+            headers: { 'X-Gemini-Key': geminiKey }
+        })
             .then(r => r.json())
             .then(tracks => {
                 const recsContainer = document.getElementById('ai-recs-container');
@@ -388,14 +422,14 @@ function refreshHomeRecommendations() {
     if (c) {
         c.innerHTML = '<div class="page-loader"><div class="spinner"></div><span>Refreshing recommendations...</span></div>';
     }
-    loadHomeRecommendations();
+    loadHomeRecommendations(true);
 }
 
-function loadHomeRecommendations() {
+function loadHomeRecommendations(forceRefresh = false) {
     const c = document.getElementById('recs-container');
     if (!c) return;
 
-    if (window._cachedHomeRecs && window._cachedHomeRecs.length > 0) {
+    if (!forceRefresh && window._cachedHomeRecs && window._cachedHomeRecs.length > 0) {
         renderTrackList(window._cachedHomeRecs, c, { singleTrackQueue: true, hideDownload: true });
         return;
     }
@@ -407,6 +441,7 @@ function loadHomeRecommendations() {
     const params = new URLSearchParams();
     if (seedIds.length) params.set('seedIds', seedIds.join(','));
     if (uniqueArtists.length) params.set('artistNames', uniqueArtists.join(','));
+    if (forceRefresh) params.set('refresh', '1');
 
     fetchWithRetry(getApiUrl(`/api/home-recommendations?${params.toString()}`))
         .then(r => r.json())
@@ -581,8 +616,9 @@ function displaySearchPageResults(results, type) {
         let grid = '<div class="card-grid">';
         results.forEach(a => {
             rememberArtistName(a.id, a.name);
+            const fallbackAttr = a.thumbnailFallback ? ` data-fallback="${escapeAttr(a.thumbnailFallback)}"` : '';
             grid += `<div class="artist-card" onclick="navigate('/artist/${encodeURIComponent(a.id)}')">
-                <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" loading="lazy">
+                <img class="artist-card-img" src="${escapeAttr(getTrackThumbnail(a))}"${fallbackAttr} onerror="handleImgError(this)" loading="lazy" decoding="async" alt="">
                 <div class="artist-card-name">${escapeHtml(a.name)}</div>
                 <div class="artist-card-type">Artist</div>
             </div>`;
@@ -749,11 +785,13 @@ function renderLibraryPage(container) {
     } else {
         html += '<div class="card-grid playlist-grid">';
         Store.playlists.forEach(pl => {
-            const coverBg = pl.coverImage
-                ? `background-image:url('${pl.coverImage}');background-size:cover;background-position:center;`
-                : `background:linear-gradient(135deg,${pl.customBgColor || '#4c1d95'},#7c3aed);`;
-            const coverContent = pl.coverImage ? '' : ICONS.music;
-            html += `<div class="album-card" onclick="navigate('/playlist/${pl.id}')" style="position:relative">
+            const safeCover = safeCssUrl(pl.coverImage);
+            const safeBg = safeCssColor(pl.customBgColor, '#4c1d95');
+            const coverBg = safeCover
+                ? `background-image:url('${escapeAttr(safeCover)}');background-size:cover;background-position:center;`
+                : `background:linear-gradient(135deg,${safeBg},#7c3aed);`;
+            const coverContent = safeCover ? '' : ICONS.music;
+            html += `<div class="album-card" onclick="navigate('/playlist/${encodeURIComponent(pl.id)}')" style="position:relative">
                 <div class="playlist-card-cover" style="${coverBg}">${coverContent}</div>
                 <div class="album-card-name">${escapeHtml(pl.name)}</div>
                 <div class="album-card-type">${pluralize(pl.tracks.length, 'song')}</div>
@@ -851,14 +889,18 @@ function renderPlaylistPage(container, id) {
     
     let html = '<div class="animate-fade-up">';
     
-    const heroBgStyle = pl.bannerImage
-        ? `background-image:url('${pl.bannerImage}');background-size:cover;background-position:center;`
-        : (pl.customBgColor ? `background:linear-gradient(135deg, ${pl.customBgColor}, rgba(0,0,0,0.8));` : 'background:linear-gradient(135deg,#4c1d95,#7c3aed);');
+    const safeBanner = safeCssUrl(pl.bannerImage);
+    const safeCover = safeCssUrl(pl.coverImage);
+    const safeBg = safeCssColor(pl.customBgColor);
+    const safePlIdJson = escapeAttr(JSON.stringify(pl.id));
+    const heroBgStyle = safeBanner
+        ? `background-image:url('${escapeAttr(safeBanner)}');background-size:cover;background-position:center;`
+        : (safeBg ? `background:linear-gradient(135deg, ${safeBg}, rgba(0,0,0,0.8));` : 'background:linear-gradient(135deg,#4c1d95,#7c3aed);');
 
-    html += `<div class="hero-section playlist-hero ${pl.bannerImage ? 'custom-hero' : ''}" style="${heroBgStyle}">
-        ${pl.bannerImage ? `<div class="playlist-banner-bg" style="background-image:url('${pl.bannerImage}')"></div>` : ''}
-        ${pl.coverImage
-            ? `<img src="${pl.coverImage}" class="playlist-custom-cover-img">`
+    html += `<div class="hero-section playlist-hero ${safeBanner ? 'custom-hero' : ''}" style="${heroBgStyle}">
+        ${safeBanner ? `<div class="playlist-banner-bg" style="background-image:url('${escapeAttr(safeBanner)}')"></div>` : ''}
+        ${safeCover
+            ? `<img src="${escapeAttr(safeCover)}" class="playlist-custom-cover-img" alt="">`
             : `<div class="hero-icon" style="background:linear-gradient(135deg,#4c1d95,#7c3aed);z-index:1">
                 <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
                </div>`
@@ -872,10 +914,10 @@ function renderPlaylistPage(container, id) {
     
     html += '<div class="hero-actions playlist-actions-row">';
     if (pl.tracks.length > 0) {
-        html += `<button class="action-btn primary" onclick="Player.playTrack(Store.playlists.find(p=>p.id==='${pl.id}').tracks[0], Store.playlists.find(p=>p.id==='${pl.id}').tracks)">▶ Play All</button>`;
+        html += `<button class="action-btn primary" onclick="const _p=Store.playlists.find(p=>p.id===${safePlIdJson});if(_p&&_p.tracks.length)Player.playTrack(_p.tracks[0], _p.tracks)">▶ Play All</button>`;
     }
-    html += `<button class="action-btn secondary" onclick="openPlaylistCustomizerModal('${pl.id}')">🎨 Customize</button>`;
-    html += `<button class="action-btn danger" onclick="if(confirm('Delete this playlist?')){Store.deletePlaylist('${pl.id}');navigate('/library')}">Delete</button>`;
+    html += `<button class="action-btn secondary" onclick="openPlaylistCustomizerModal(${safePlIdJson})">🎨 Customize</button>`;
+    html += `<button class="action-btn danger" onclick="if(confirm('Delete this playlist?')){Store.deletePlaylist(${safePlIdJson});navigate('/library')}">Delete</button>`;
     html += '</div>';
     
     html += '<div id="playlist-tracks"></div>';
@@ -886,7 +928,7 @@ function renderPlaylistPage(container, id) {
         renderTrackList(pl.tracks, document.getElementById('playlist-tracks'), {
             showIndex: true,
             showRemove: true,
-            onRemove: `(function(id){ Store.removeFromPlaylist('${pl.id}', id); Router.render(Router.currentRoute); })`
+            onRemove: `(function(tid){ Store.removeFromPlaylist(${JSON.stringify(pl.id)}, tid); Router.render(Router.currentRoute); })`
         });
     } else {
         document.getElementById('playlist-tracks').innerHTML = '<div class="empty-state"><h3>No songs yet</h3><p>Search for songs and add them to this playlist</p></div>';
@@ -895,55 +937,88 @@ function renderPlaylistPage(container, id) {
 
 // ===== ARTIST PAGE =====
 window._artistCache = window._artistCache || new Map();
-window._artistShowingAll = window._artistShowingAll || false;
+const ARTIST_CACHE_MAX = 30;
+window._artistShowingAllId = null;
+window._currentArtistId = null;
 // An artist id is not always a YouTube Music artist channel — ids taken from a
 // track's uploader are plain YouTube channels, and /api/artist can't parse
 // those. Remembering the display name we already had lets the backend resolve
 // the artist by name instead of returning an empty page.
 window._artistNameHints = window._artistNameHints || new Map();
 
-function rememberArtistName(id, name) {
-    if (!id || !name) return;
-    try { window._artistNameHints.set(String(id), String(name)); } catch (e) {}
-}
-
-function artistQuery(id) {
-    const hint = window._artistNameHints.get(String(id));
-    return `/api/artist?id=${encodeURIComponent(id)}`
-        + (hint && hint !== id ? `&name=${encodeURIComponent(hint)}` : '')
-        + (window._artistShowingAll ? '&all=1' : '');
-}
-
-function toggleArtistAllSongs(id) {
-    window._artistShowingAll = !window._artistShowingAll;
-    const cacheKey = `${id}:${window._artistShowingAll ? 'all' : 'default'}`;
-    const container = document.getElementById('main-content');
-    if (window._artistCache.has(cacheKey)) {
-        renderArtistPage(container, id);
-    } else {
-        container.innerHTML = '<div class="page-loader"><div class="spinner"></div><span>Loading all songs...</span></div>';
-        fetchWithRetry(getApiUrl(artistQuery(id)))
-            .then(r => r.json())
-            .then(artist => {
-                window._artistCache.set(cacheKey, artist);
-                renderArtistPage(container, id);
-            }).catch(e => {
-                showToast('Failed to load all songs', 'error');
-                window._artistShowingAll = !window._artistShowingAll;
-                renderArtistPage(container, id);
-            });
+function _setArtistCache(key, value) {
+    window._artistCache.delete(key);
+    window._artistCache.set(key, value);
+    while (window._artistCache.size > ARTIST_CACHE_MAX) {
+        window._artistCache.delete(window._artistCache.keys().next().value);
     }
 }
 
+function rememberArtistName(id, name) {
+    if (!id || !name) return;
+    try {
+        window._artistNameHints.set(String(id), String(name));
+        while (window._artistNameHints.size > 200) {
+            window._artistNameHints.delete(window._artistNameHints.keys().next().value);
+        }
+    } catch (e) {}
+}
+
+function artistQuery(id, showAll) {
+    const hint = window._artistNameHints.get(String(id));
+    return `/api/artist?id=${encodeURIComponent(id)}`
+        + (hint && hint !== id ? `&name=${encodeURIComponent(hint)}` : '')
+        + (showAll ? '&all=1' : '');
+}
+
+function toggleArtistAllSongs() {
+    const id = window._currentArtistId;
+    if (!id) return;
+    const isNowShowingAll = window._artistShowingAllId !== id;
+    window._artistShowingAllId = isNowShowingAll ? id : null;
+    const container = document.getElementById('page-content');
+    if (!container) return;
+
+    const cacheKey = `${id}:${isNowShowingAll ? 'all' : 'default'}`;
+    if (window._artistCache.has(cacheKey)) {
+        renderArtistPage(container, id);
+        return;
+    }
+
+    // If we already fetched a full list on default load (e.g. <= 100 songs and
+    // backend says no more), expanding locally is instant with zero network wait.
+    const defaultData = window._artistCache.get(`${id}:default`);
+    if (isNowShowingAll && defaultData && !defaultData.hasMoreSongs) {
+        _setArtistCache(cacheKey, defaultData);
+        renderArtistPage(container, id);
+        return;
+    }
+
+    const renderToken = ++window._pageRenderSeq;
+    container.innerHTML = '<div class="page-loader"><div class="spinner"></div><span>Loading all songs...</span></div>';
+    fetchWithRetry(getApiUrl(artistQuery(id, isNowShowingAll)))
+        .then(r => r.json())
+        .then(artist => {
+            if (renderToken !== window._pageRenderSeq) return;
+            _setArtistCache(cacheKey, artist);
+            renderArtistPage(container, id);
+        }).catch(() => {
+            if (renderToken !== window._pageRenderSeq) return;
+            showToast('Failed to load all songs', 'error');
+            window._artistShowingAllId = isNowShowingAll ? null : id;
+            renderArtistPage(container, id);
+        });
+}
+
 function renderArtistPage(container, id) {
-    const cacheKey = `${id}:${window._artistShowingAll ? 'all' : 'default'}`;
-    
+    window._currentArtistId = id;
+    const showingAll = window._artistShowingAllId === id;
+    const cacheKey = `${id}:${showingAll ? 'all' : 'default'}`;
+    const renderToken = ++window._pageRenderSeq;
+
     const displayArtist = (artist) => {
-        if (!container) return;
+        if (!container || renderToken !== window._pageRenderSeq) return;
         if (artist.error) {
-            // The raw backend error used to be printed straight into the page,
-            // so users saw things like a connection-pool exception string. Log
-            // it for diagnostics and show something they can act on.
             console.warn('Artist load failed:', artist.error);
             container.innerHTML = renderErrorState(
                 "Couldn't load this artist",
@@ -951,78 +1026,83 @@ function renderArtistPage(container, id) {
                 `Router.render(${JSON.stringify('/artist/' + encodeURIComponent(id))})`);
             return;
         }
-        
+
         const avatar = artist.avatar || artist.thumbnail || artist.thumbnails?.[1]?.url || artist.thumbnails?.[0]?.url || (artist.songs?.[0] ? getTrackThumbnail(artist.songs[0]) : '') || FALLBACK_IMG;
-        const banner = artist.banner || artist.thumbnails?.[0]?.url || avatar || '';
+        const avatarFallback = artist.avatarFallback || (artist.songs?.[0] ? getTrackThumbnail(artist.songs[0]) : '') || '';
+        const banner = safeCssUrl(artist.banner || artist.thumbnails?.[0]?.url || avatar || '');
+        const allSongs = Array.isArray(artist.songs) ? artist.songs : [];
+        const visibleSongs = showingAll ? allSongs : allSongs.slice(0, 15);
+        const canExpand = allSongs.length > 15 || !!artist.hasMoreSongs;
+
         let html = '<div class="animate-fade-up">';
-        
+
         // Hero
-        html += `<div class="hero-section artist-hero" style="background-image:url('${escapeAttr(banner)}')">
+        html += `<div class="hero-section artist-hero" ${banner ? `style="background-image:url('${escapeAttr(banner)}')"` : ''}>
             <div class="hero-overlay"></div>
             <div class="hero-info">
-                <img class="artist-profile-avatar" src="${escapeAttr(avatar)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="${escapeHtml(artist.name || '')}">
+                <img class="artist-profile-avatar" src="${escapeAttr(avatar)}"${avatarFallback ? ` data-fallback="${escapeAttr(avatarFallback)}"` : ''} onerror="handleImgError(this)" alt="${escapeAttr(artist.name || '')}">
                 <div class="artist-hero-text">
                     <div class="hero-type">Artist</div>
                     <h1 class="artist-hero-name">${escapeHtml(artist.name || '')}</h1>
-                    ${artist.songs ? `<div class="artist-hero-meta">${pluralize(artist.songs.length, 'top song')}</div>` : ''}
+                    ${allSongs.length ? `<div class="artist-hero-meta">${pluralize(allSongs.length, 'song')}</div>` : ''}
                 </div>
             </div>
         </div>`;
-        
+
         // Actions
-        if (artist.songs && artist.songs.length > 0) {
+        if (allSongs.length > 0) {
             html += '<div class="hero-actions">';
             html += `<button class="action-btn primary" onclick="Player.playTrack(window._artistSongs[0], window._artistSongs)">▶ Play</button>`;
             html += `<button class="action-btn secondary" onclick="Player.playTrack(window._artistSongs[Math.floor(Math.random()*window._artistSongs.length)], window._artistSongs)">🔀 Shuffle</button>`;
             html += '</div>';
         }
-        
+
         // Songs Header with View All Music toggle
-        if (artist.songs && artist.songs.length > 0) {
+        if (allSongs.length > 0) {
             html += `<section>
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
-                    <h2 class="section-title" style="margin:0">${window._artistShowingAll ? 'All Songs' : 'Popular Songs'}</h2>
-                    <button class="action-btn secondary" style="padding:6px 14px;font-size:0.82rem;border-radius:var(--radius-full);display:inline-flex;align-items:center;gap:6px" onclick="toggleArtistAllSongs('${encodeURIComponent(id)}')">
-                        ${window._artistShowingAll ? 'Show Top Songs' : 'View All Music (' + artist.songs.length + ')'}
-                    </button>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;gap:8px">
+                    <h2 class="section-title" style="margin:0">${showingAll ? 'All Songs' : 'Popular Songs'}</h2>
+                    ${canExpand || showingAll ? `<button class="action-btn secondary" style="padding:6px 14px;font-size:0.82rem;border-radius:var(--radius-full);display:inline-flex;align-items:center;gap:6px;flex-shrink:0" onclick="toggleArtistAllSongs()">
+                        ${showingAll ? 'Show Top Songs' : 'View All Music (' + allSongs.length + (artist.hasMoreSongs ? '+' : '') + ')'}
+                    </button>` : ''}
                 </div>
                 <div id="artist-tracks"></div>
             </section>`;
         }
-        
+
         // Albums
         if (artist.topAlbums && artist.topAlbums.length > 0) {
             html += '<section style="margin-top:2rem"><h2 class="section-title">Albums</h2><div class="card-grid">';
             artist.topAlbums.forEach(a => {
                 html += `<div class="album-card" onclick="navigate('/album/${encodeURIComponent(a.id)}')">
-                    <img class="album-card-img" src="${a.thumbnail || FALLBACK_IMG}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">
+                    <img class="album-card-img" src="${escapeAttr(a.thumbnail || FALLBACK_IMG)}" loading="lazy" decoding="async" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">
                     <div class="album-card-name">${escapeHtml(a.name || '')}</div>
-                    <div class="album-card-type">${a.year || 'Album'}</div>
+                    <div class="album-card-type">${escapeHtml(a.year || 'Album')}</div>
                 </div>`;
             });
             html += '</div></section>';
         }
-        
+
         // Singles
         if (artist.singles && artist.singles.length > 0) {
-            html += '<section style="margin-top:2rem"><h2 class="section-title">Singles & EPs</h2><div class="card-grid">';
+            html += '<section style="margin-top:2rem"><h2 class="section-title">Singles &amp; EPs</h2><div class="card-grid">';
             artist.singles.forEach(a => {
                 html += `<div class="album-card" onclick="navigate('/album/${encodeURIComponent(a.id)}')">
-                    <img class="album-card-img" src="${a.thumbnail || FALLBACK_IMG}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">
+                    <img class="album-card-img" src="${escapeAttr(a.thumbnail || FALLBACK_IMG)}" loading="lazy" decoding="async" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">
                     <div class="album-card-name">${escapeHtml(a.name || '')}</div>
-                    <div class="album-card-type">${a.year || 'Single'}</div>
+                    <div class="album-card-type">${escapeHtml(a.year || 'Single')}</div>
                 </div>`;
             });
             html += '</div></section>';
         }
-        
+
         html += '</div>';
         container.innerHTML = html;
-        
+
         // Render track list with showViews: true to display stream count per song
-        if (artist.songs && artist.songs.length > 0) {
-            window._artistSongs = artist.songs;
-            renderTrackList(artist.songs, document.getElementById('artist-tracks'), { showViews: true });
+        if (allSongs.length > 0) {
+            window._artistSongs = allSongs;
+            renderTrackList(visibleSongs, document.getElementById('artist-tracks'), { showViews: true });
         }
     };
 
@@ -1032,16 +1112,15 @@ function renderArtistPage(container, id) {
     }
 
     container.innerHTML = '<div class="page-loader"><div class="spinner"></div><span>Loading artist...</span></div>';
-    
-    fetchWithRetry(getApiUrl(artistQuery(id)))
+
+    fetchWithRetry(getApiUrl(artistQuery(id, showingAll)))
         .then(r => r.json())
         .then(artist => {
-            window._artistCache.set(cacheKey, artist);
+            if (!artist.error) _setArtistCache(cacheKey, artist);
             displayArtist(artist);
         }).catch(e => {
-            // e.message went straight into innerHTML unescaped here, so any
-            // markup in an error string would have been parsed as HTML.
             console.warn('Artist request failed:', e);
+            if (renderToken !== window._pageRenderSeq) return;
             if (!window._artistCache.has(cacheKey) && container) {
                 container.innerHTML = renderErrorState(
                     "Couldn't load this artist",
@@ -1053,11 +1132,13 @@ function renderArtistPage(container, id) {
 
 // ===== ALBUM PAGE =====
 function renderAlbumPage(container, id) {
+    const renderToken = ++window._pageRenderSeq;
     container.innerHTML = '<div class="page-loader"><div class="spinner"></div><span>Loading album...</span></div>';
-    
+
     fetchWithRetry(getApiUrl(`/api/album?id=${encodeURIComponent(id)}`))
         .then(r => r.json())
         .then(album => {
+            if (renderToken !== window._pageRenderSeq || !container) return;
             if (album.error) {
                 console.warn('Album load failed:', album.error);
                 container.innerHTML = renderErrorState(
@@ -1066,39 +1147,43 @@ function renderAlbumPage(container, id) {
                     `Router.render(${JSON.stringify('/album/' + encodeURIComponent(id))})`);
                 return;
             }
-            
+
             const thumb = album.thumbnails?.[album.thumbnails.length - 1]?.url || album.thumbnails?.[0]?.url || '';
+            if (album.artist?.name) {
+                rememberArtistName(album.artist.artistId || album.artist.name, album.artist.name);
+            }
             let html = '<div class="animate-fade-up">';
-            
+
             html += `<div class="hero-section album-hero">
-                <img class="hero-art" src="${thumb || FALLBACK_IMG}" onerror="this.onerror=null;this.src=FALLBACK_IMG;">
+                <img class="hero-art" src="${escapeAttr(thumb || FALLBACK_IMG)}" onerror="this.onerror=null;this.src=FALLBACK_IMG;" alt="">
                 <div class="hero-info">
                     <div class="hero-type">${escapeHtml(album.type || 'Album')}</div>
                     <h1>${escapeHtml(album.name || '')}</h1>
                     <p class="hero-meta">
                         ${album.artist?.name ? `<a href="#/artist/${encodeURIComponent(album.artist.artistId || album.artist.name || '')}">${escapeHtml(album.artist.name)}</a>` : ''}
-                        ${album.year ? ` • ${album.year}` : ''}
+                        ${album.year ? ` • ${escapeHtml(album.year)}` : ''}
                         ${album.songs ? ` • ${pluralize(album.songs.length, 'song')}` : ''}
                     </p>
                 </div>
             </div>`;
-            
+
             if (album.songs && album.songs.length > 0) {
                 html += '<div class="hero-actions">';
                 html += `<button class="action-btn primary" onclick="Player.playTrack(window._albumSongs[0], window._albumSongs)">▶ Play All</button>`;
                 html += '</div>';
                 html += '<div id="album-tracks"></div>';
             }
-            
+
             html += '</div>';
             container.innerHTML = html;
-            
+
             if (album.songs && album.songs.length > 0) {
                 window._albumSongs = album.songs;
                 renderTrackList(album.songs, document.getElementById('album-tracks'), { showIndex: true });
             }
         }).catch(e => {
             console.warn('Album request failed:', e);
+            if (renderToken !== window._pageRenderSeq || !container) return;
             container.innerHTML = renderErrorState(
                 "Couldn't load this album",
                 'Check your connection and try again.',
@@ -1149,6 +1234,14 @@ function renderSettingsPage(container) {
             <div class="settings-menu-info">
                 <div class="settings-menu-title">Server & API URL</div>
                 <div class="settings-menu-desc">Configure Flask backend endpoint.</div>
+            </div>
+        </div>
+
+        <div class="settings-menu-card" onclick="openCloudSyncModal()">
+            <div class="settings-menu-icon">☁️</div>
+            <div class="settings-menu-info">
+                <div class="settings-menu-title">Cloud Sync</div>
+                <div class="settings-menu-desc">Keep playlists, likes and your playhead the same on every device.</div>
             </div>
         </div>
 
@@ -1205,12 +1298,15 @@ function saveApiServerUrl() {
 
 function toggleAutoplay() {
     Store.autoplayEnabled = document.getElementById('autoplay-toggle').checked;
-    Store.save();
+    Store.save('settings');
+    if (typeof Player !== 'undefined' && Player._pushNextTrackToNative) {
+        Player._pushNextTrackToNative();
+    }
 }
 
 function toggleCrossfade() {
     Store.crossfadeEnabled = document.getElementById('crossfade-toggle').checked;
-    Store.save();
+    Store.save('settings');
     const section = document.getElementById('crossfade-duration-section');
     if (section) {
         section.style.opacity = Store.crossfadeEnabled ? '1' : '0.4';
@@ -1220,7 +1316,7 @@ function toggleCrossfade() {
 
 function updateCrossfadeDuration(val) {
     Store.crossfadeDuration = parseInt(val, 10);
-    Store.save();
+    Store.save('settings');
     const label = document.getElementById('crossfade-duration-label');
     if (label) label.textContent = val + 's';
 }

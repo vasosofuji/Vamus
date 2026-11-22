@@ -164,6 +164,14 @@ public class PlaybackQueue {
         return currentTrackId;
     }
 
+    // Snapshots let a freshly created UI rebuild what native is already playing.
+    public synchronized Track getCurrentTrack() { return currentTrack; }
+    public synchronized List<Track> upcomingSnapshot() { return new ArrayList<>(upcoming); }
+    public synchronized List<Track> contextSnapshot() { return new ArrayList<>(context); }
+    public synchronized List<Track> historySnapshot() { return new ArrayList<>(history); }
+    public synchronized String getRepeat() { return repeat; }
+    public synchronized boolean isShuffle() { return shuffle; }
+
     /**
      * Decides what to play when the current track finishes.
      *

@@ -17,6 +17,7 @@ const Router = {
     render(path) {
         const content = document.getElementById('page-content');
         if (!content) return;
+        if (typeof window._pageRenderSeq === 'number') window._pageRenderSeq++;
         
         const topBar = document.getElementById('top-bar');
         if (topBar) {

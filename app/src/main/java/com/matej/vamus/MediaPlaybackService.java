@@ -45,6 +45,10 @@ public class MediaPlaybackService extends Service {
     private static final int NOTIFICATION_ID = 1001;
 
     private static final int MAX_SAME_TRACK_RETRIES = 3;
+    // Connection drops (tunnel, Wi-Fi handover, backend still booting) retry
+    // the same track with growing delays instead of skipping: skipping used to
+    // burn through up to six queued songs during a ten-second outage.
+    private static final int MAX_CONNECTIVITY_RETRIES = 8;
     private static final int MAX_CONSECUTIVE_SKIPS = 6;
     private static final long MIN_PLAYED_MS_FOR_SUCCESS = 5000;
     private static final long RETRY_DELAY_MS = 700;
@@ -62,14 +66,14 @@ public class MediaPlaybackService extends Service {
      * same directory throws, so the crossfade player and the main player must
      * both go through here.
      */
-    private synchronized SimpleCache getCache() {
-        if (audioCache == null) {
+    private static synchronized SimpleCache getCache(android.content.Context context) {
+        if (audioCache == null && context != null) {
             try {
-                java.io.File cacheDir = new java.io.File(getCacheDir(), "media_cache");
+                java.io.File cacheDir = new java.io.File(context.getCacheDir(), "media_cache");
                 LeastRecentlyUsedCacheEvictor evictor =
                         new LeastRecentlyUsedCacheEvictor(AUDIO_CACHE_BYTES);
                 audioCache = new SimpleCache(cacheDir, evictor,
-                        new StandaloneDatabaseProvider(getApplicationContext()));
+                        new StandaloneDatabaseProvider(context.getApplicationContext()));
             } catch (Exception e) {
                 dbg("Failed to initialize SimpleCache: " + e);
             }
@@ -77,13 +81,241 @@ public class MediaPlaybackService extends Service {
         return audioCache;
     }
 
-    /** Bytes currently held by the audio cache, or -1 if it isn't open. */
+    private static DefaultHttpDataSource.Factory newHttpFactory() {
+        return new DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(30000)
+                .setReadTimeoutMs(30000)
+                .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36");
+    }
+
+    /** Network source for streams: http(s) with open-ended reads split into ranges. */
+    private static androidx.media3.datasource.DataSource.Factory newNetworkFactory(android.content.Context context) {
+        final androidx.media3.datasource.DataSource.Factory base =
+                new androidx.media3.datasource.DefaultDataSource.Factory(context, newHttpFactory());
+        return new androidx.media3.datasource.DataSource.Factory() {
+            @Override public androidx.media3.datasource.DataSource createDataSource() {
+                return new ChunkedRangeDataSource(base.createDataSource());
+            }
+        };
+    }
+
+    /**
+     * Reads a stream as a series of bounded Range requests.
+     *
+     * googlevideo throttles open-ended requests ("Range: bytes=N-") to roughly
+     * 2x realtime, but serves bounded ranges at full line speed (measured: 4 MB
+     * in under a second vs ~35 KB/s open-ended). ExoPlayer only ever asks for
+     * open-ended reads, so the buffer filled at a crawl: slow starts, stalls on
+     * any network hiccup, and forward seeks that waited on the network. Each
+     * open-ended read is served here as consecutive 4 MB ranges against the
+     * already-redirected googlevideo URL.
+     *
+     * Falls back to a plain pass-through whenever the server does not answer
+     * with a Content-Range (e.g. offline files served whole).
+     */
+    static final class ChunkedRangeDataSource implements androidx.media3.datasource.DataSource {
+        static final long CHUNK_BYTES = 4L * 1024 * 1024;
+
+        private final androidx.media3.datasource.DataSource upstream;
+        private androidx.media3.datasource.DataSpec spec;
+        private android.net.Uri chunkUri;
+        private long position;
+        private long end;             // exclusive; C.LENGTH_UNSET while unknown
+        private long chunkRemaining;
+        private boolean passthrough;
+        private boolean upstreamOpen;
+
+        ChunkedRangeDataSource(androidx.media3.datasource.DataSource upstream) {
+            this.upstream = upstream;
+        }
+
+        @Override
+        public void addTransferListener(androidx.media3.datasource.TransferListener listener) {
+            upstream.addTransferListener(listener);
+        }
+
+        @Override
+        public long open(androidx.media3.datasource.DataSpec dataSpec) throws java.io.IOException {
+            spec = dataSpec;
+            chunkUri = dataSpec.uri;
+            position = dataSpec.position;
+            end = dataSpec.length == C.LENGTH_UNSET ? C.LENGTH_UNSET : dataSpec.position + dataSpec.length;
+            passthrough = isOfflineUrl(String.valueOf(dataSpec.uri));
+            if (passthrough) {
+                upstreamOpen = true;
+                return upstream.open(dataSpec);
+            }
+            openChunk();
+            long total = parseTotalLength(upstream.getResponseHeaders());
+            if (total == C.LENGTH_UNSET) {
+                // Not a ranged response, so the bounded request would cut the
+                // stream short: reopen exactly as asked and pass reads through.
+                passthrough = true;
+                upstreamOpen = false;
+                upstream.close();
+                long len = upstream.open(dataSpec);
+                upstreamOpen = true;
+                return len;
+            }
+            // Later chunks go straight to the final (post-redirect) URL.
+            android.net.Uri finalUri = upstream.getUri();
+            if (finalUri != null) chunkUri = finalUri;
+            if (end == C.LENGTH_UNSET || end > total) end = total;
+            return end - dataSpec.position;
+        }
+
+        private void openChunk() throws java.io.IOException {
+            if (upstreamOpen) {
+                upstreamOpen = false;
+                upstream.close();
+            }
+            long chunkEnd = position + CHUNK_BYTES;
+            if (end != C.LENGTH_UNSET) chunkEnd = Math.min(chunkEnd, end);
+            androidx.media3.datasource.DataSpec chunk = spec.buildUpon()
+                    .setUri(chunkUri)
+                    .setPosition(position)
+                    .setLength(chunkEnd - position)
+                    .build();
+            long opened = upstream.open(chunk);
+            upstreamOpen = true;
+            chunkRemaining = opened != C.LENGTH_UNSET ? opened : chunkEnd - position;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws java.io.IOException {
+            if (length == 0) return 0;
+            if (passthrough) return upstream.read(buffer, offset, length);
+            if (position >= end) return C.RESULT_END_OF_INPUT;
+            boolean freshChunk = false;
+            if (chunkRemaining <= 0) {
+                openChunk();
+                freshChunk = true;
+            }
+            int n = upstream.read(buffer, offset, (int) Math.min(length, chunkRemaining));
+            if (n == C.RESULT_END_OF_INPUT) {
+                // A chunk that came back short continues in a new one; a chunk
+                // that is empty from the start means the server has no more.
+                if (freshChunk) return C.RESULT_END_OF_INPUT;
+                chunkRemaining = 0;
+                return read(buffer, offset, length);
+            }
+            position += n;
+            chunkRemaining -= n;
+            return n;
+        }
+
+        @Override
+        public android.net.Uri getUri() {
+            return upstream.getUri();
+        }
+
+        @Override
+        public java.util.Map<String, java.util.List<String>> getResponseHeaders() {
+            return upstream.getResponseHeaders();
+        }
+
+        @Override
+        public void close() throws java.io.IOException {
+            spec = null;
+            if (upstreamOpen) {
+                upstreamOpen = false;
+                upstream.close();
+            }
+        }
+
+        /** Total size from "Content-Range: bytes a-b/TOTAL", or C.LENGTH_UNSET. */
+        static long parseTotalLength(java.util.Map<String, java.util.List<String>> headers) {
+            if (headers == null) return C.LENGTH_UNSET;
+            for (java.util.Map.Entry<String, java.util.List<String>> e : headers.entrySet()) {
+                if (e.getKey() == null || !"content-range".equalsIgnoreCase(e.getKey())) continue;
+                for (String v : e.getValue()) {
+                    int slash = v == null ? -1 : v.lastIndexOf('/');
+                    if (slash < 0) continue;
+                    try {
+                        return Long.parseLong(v.substring(slash + 1).trim());
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+            return C.LENGTH_UNSET;
+        }
+    }
+
+    /** Bytes of the next track pulled to disk ahead of time (~40-90s of audio). */
+    private static final long PRECACHE_BYTES = 1536 * 1024L;
+    private static final java.util.concurrent.ExecutorService precacheExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static volatile String lastPrecachedKey = null;
+
+    /**
+     * Writes the first ~1.5 MB of a stream into the shared audio cache.
+     *
+     * The track's URL is only resolved by the backend ahead of time; the
+     * audio itself was fetched from scratch when the track started, which put
+     * a network round trip plus ExoPlayer's initial buffer into every track
+     * change and let a crossfade's outgoing song end before the incoming one
+     * was audible. With the head on disk, the next track starts from local
+     * storage and the network catches up behind it.
+     */
+    public static void precacheHead(android.content.Context context, final String url) {
+        if (url == null || url.isEmpty() || isOfflineUrl(url)) return;
+        final SimpleCache cache = getCache(context);
+        if (cache == null) return;
+        final String key = "vamus:" + shortId(url);
+        if (key.equals(lastPrecachedKey)) return;
+        lastPrecachedKey = key;
+        final android.content.Context appCtx = context.getApplicationContext();
+        precacheExecutor.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (cache.getCachedBytes(key, 0, PRECACHE_BYTES) >= PRECACHE_BYTES) return;
+                    CacheDataSource source = new CacheDataSource.Factory()
+                            .setCache(cache)
+                            .setUpstreamDataSourceFactory(newNetworkFactory(appCtx))
+                            .setCacheKeyFactory(VAMUS_CACHE_KEY_FACTORY)
+                            .createDataSource();
+                    androidx.media3.datasource.DataSpec spec = new androidx.media3.datasource.DataSpec.Builder()
+                            .setUri(url)
+                            .setPosition(0)
+                            .setLength(PRECACHE_BYTES)
+                            .build();
+                    new androidx.media3.datasource.cache.CacheWriter(source, spec, null, null).cache();
+                    dbg("precached head id=" + shortId(url));
+                } catch (Exception e) {
+                    // Best effort: playback simply streams it as before.
+                    if (key.equals(lastPrecachedKey)) lastPrecachedKey = null;
+                    dbg("precache failed id=" + shortId(url) + ": " + e);
+                }
+            }
+        });
+    }
+
+    /** Bytes currently held by the audio cache, or -1 on error. */
     public static long getAudioCacheBytes() {
+        return getAudioCacheBytes(null);
+    }
+
+    public static long getAudioCacheBytes(android.content.Context context) {
         try {
-            return audioCache != null ? audioCache.getCacheSpace() : -1;
+            if (audioCache != null) return audioCache.getCacheSpace();
+            if (context != null) {
+                java.io.File dir = new java.io.File(context.getCacheDir(), "media_cache");
+                return dir.exists() ? folderSizeBytes(dir) : 0L;
+            }
+            return -1;
         } catch (Exception e) {
             return -1;
         }
+    }
+
+    private static long folderSizeBytes(java.io.File dir) {
+        long sum = 0L;
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0L;
+        for (java.io.File f : files) {
+            sum += f.isDirectory() ? folderSizeBytes(f) : f.length();
+        }
+        return sum;
     }
 
     /**
@@ -110,6 +342,29 @@ public class MediaPlaybackService extends Service {
             dbg("clearAudioCache error: " + e);
         }
         return removed;
+    }
+
+    public static synchronized int clearAudioCache(android.content.Context context) {
+        if (audioCache != null) return clearAudioCache();
+        if (context == null) return 0;
+        java.io.File dir = new java.io.File(context.getCacheDir(), "media_cache");
+        return dir.exists() ? deleteChildrenCount(dir) : 0;
+    }
+
+    private static int deleteChildrenCount(java.io.File dir) {
+        int count = 0;
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0;
+        for (java.io.File f : files) {
+            if (f.isDirectory()) {
+                count += deleteChildrenCount(f);
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            } else if (f.delete()) {
+                count++;
+            }
+        }
+        return count;
     }
     /**
      * Cache key derived from the track id rather than the full URL.
@@ -241,15 +496,23 @@ public class MediaPlaybackService extends Service {
     }
 
     // ----------------------------------------------------------------- logging
+    private static volatile boolean debugLoggingEnabled = false;
     private static final java.util.concurrent.ExecutorService dbgExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
+    public static void setDebugLoggingEnabled(boolean enabled) {
+        debugLoggingEnabled = enabled;
+    }
+
     static void dbg(final String msg) {
+        if (!debugLoggingEnabled) return;
         dbgExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    String u = "http://127.0.0.1:5000/api/debug/push?m="
+                    PlaybackBridge bridge = PlaybackBridge.getInstance();
+                    String base = (bridge != null) ? bridge.getApiBaseUrl() : "http://127.0.0.1:5000";
+                    String u = base + "/api/debug/push?m="
                             + java.net.URLEncoder.encode("[native] " + msg, "UTF-8");
                     java.net.HttpURLConnection c =
                             (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
@@ -293,7 +556,6 @@ public class MediaPlaybackService extends Service {
         if (powerManager != null) {
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vamus::PlaybackWakeLock");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
         }
 
         WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
@@ -304,8 +566,25 @@ public class MediaPlaybackService extends Service {
                 wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL, "Vamus::PlaybackWifiLock");
             }
             wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
         }
+    }
+
+    private void acquireLocks() {
+        try {
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+        } catch (Exception ignored) {}
+        try {
+            if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Exception ignored) {}
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -346,8 +625,8 @@ public class MediaPlaybackService extends Service {
 
     private void ensureForeground() {
         if (isForeground) return;
-        MainActivity activity = MainActivity.getInstance();
-        Notification notification = activity != null ? activity.getLastNotification() : null;
+        PlaybackBridge bridge = PlaybackBridge.getInstance();
+        Notification notification = bridge != null ? bridge.getLastNotification() : null;
         if (notification == null) {
             Notification.Builder builder;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -357,7 +636,7 @@ public class MediaPlaybackService extends Service {
             }
             builder.setContentTitle("Vamus")
                     .setContentText("Loading playback...")
-                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .setSmallIcon(R.drawable.ic_notification_vamus)
                     .setOngoing(true);
             notification = builder.build();
         }
@@ -399,14 +678,7 @@ public class MediaPlaybackService extends Service {
                 .setBackBuffer(30000, true)
                 .build();
 
-        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(30000)
-                .setReadTimeoutMs(30000)
-                .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36");
-
-        androidx.media3.datasource.DataSource.Factory dataSourceFactory =
-                new androidx.media3.datasource.DefaultDataSource.Factory(this, http);
+        androidx.media3.datasource.DataSource.Factory dataSourceFactory = newNetworkFactory(this);
 
         // Put the LRU disk cache in front of the network.
         //
@@ -420,7 +692,7 @@ public class MediaPlaybackService extends Service {
         //
         // FLAG_IGNORE_CACHE_ON_ERROR keeps a cache fault from being fatal:
         // playback falls through to the network instead of failing.
-        SimpleCache cache = getCache();
+        SimpleCache cache = getCache(this);
         if (cache != null) {
             final androidx.media3.datasource.DataSource.Factory upstream = dataSourceFactory;
             final CacheDataSource.Factory cachedFactory = new CacheDataSource.Factory()
@@ -466,12 +738,38 @@ public class MediaPlaybackService extends Service {
     private final Player.Listener mainListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
+            PlaybackBridge bridge = PlaybackBridge.getInstance();
             if (state == Player.STATE_READY) {
                 if (!startReported) {
                     startReported = true;
                     currentTrackStartMs = System.currentTimeMillis();
                     long dur = player != null ? player.getDuration() : 0;
                     dbg("PREPARED -> playing (dur=" + (dur == C.TIME_UNSET ? -1 : dur) + "ms)");
+                }
+                if (player != null) {
+                    boolean active = player.getPlayWhenReady();
+                    long pos = Math.max(0L, player.getCurrentPosition());
+                    long dur = player.getDuration();
+                    long validDur = (dur == C.TIME_UNSET || dur < 0L) ? 0L : dur;
+                    cachedPositionMs = pos;
+                    cachedIsPlaying = active;
+                    if (validDur > 0 && validDur != cachedDurationMs) {
+                        cachedDurationMs = validDur;
+                        if (bridge != null) bridge.updateNativeDuration(validDur);
+                    }
+                    if (bridge != null) {
+                        bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, false);
+                    }
+                }
+            } else if (state == Player.STATE_BUFFERING) {
+                if (player != null) {
+                    boolean active = player.getPlayWhenReady();
+                    long pos = Math.max(0L, player.getCurrentPosition());
+                    cachedPositionMs = pos;
+                    cachedIsPlaying = active;
+                    if (bridge != null) {
+                        bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, true);
+                    }
                 }
             } else if (state == Player.STATE_ENDED) {
                 // Distinguish a track that genuinely reached its end from a
@@ -492,18 +790,79 @@ public class MediaPlaybackService extends Service {
         }
 
         @Override
+        public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            PlaybackBridge bridge = PlaybackBridge.getInstance();
+            if (!playWhenReady) {
+                if (player != null) {
+                    cachedPositionMs = Math.max(0L, player.getCurrentPosition());
+                }
+                cachedIsPlaying = false;
+                stopPositionTicker();
+                releaseLocks();
+                if (bridge != null) {
+                    bridge.publishPlaybackState(false, cachedPositionMs, cachedDurationMs);
+                    bridge.notifyPlaybackToggled(false);
+                }
+            } else if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                acquireLocks();
+                cachedIsPlaying = true;
+                startPositionTicker();
+                if (bridge != null) {
+                    bridge.publishPlaybackState(true, cachedPositionMs, cachedDurationMs);
+                    bridge.notifyPlaybackToggled(true);
+                }
+            }
+        }
+
+        @Override
         public void onPlayerError(PlaybackException error) {
             dbg("ExoPlayer error: " + error.getErrorCodeName() + " (" + error.errorCode + ") "
                     + (error.getMessage() != null ? error.getMessage() : ""));
+            lastErrorWasConnectivity = isConnectivityError(error);
+            releasePlayers();
             onTrackFinished(true, false);
         }
     };
 
+    private boolean lastErrorWasConnectivity = false;
+    // Only source (2xxx IO) errors can mean a dead stream URL; a decoder glitch
+    // retried with refresh=1 paid ~1.5 s of needless backend re-resolution.
+    private boolean lastErrorNeedsFreshUrl = true;
+
+    private boolean isConnectivityError(PlaybackException error) {
+        int code = error.errorCode;
+        lastErrorNeedsFreshUrl = code / 1000 == 2;
+        if (code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                || code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) {
+            return true;
+        }
+        return !isOfflineUrl(currentUrl) && !isOnline();
+    }
+
+    private boolean isOnline() {
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            android.net.Network network = cm.getActiveNetwork();
+            if (network == null) return false;
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
     /** Entry point called from JS/native. Always runs on the main thread. */
     public void play(final String url, final boolean isCrossfade, final int crossfadeDurationMs) {
+        play(url, isCrossfade, crossfadeDurationMs, 0L);
+    }
+
+    public void play(final String url, final boolean isCrossfade, final int crossfadeDurationMs,
+                     final long startPositionMs) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post(new Runnable() {
-                @Override public void run() { play(url, isCrossfade, crossfadeDurationMs); }
+                @Override public void run() { play(url, isCrossfade, crossfadeDurationMs, startPositionMs); }
             });
             return;
         }
@@ -520,30 +879,49 @@ public class MediaPlaybackService extends Service {
         currentUrl = url;
         dbg("play id=" + shortId(url) + " cf=" + isCrossfade);
 
-        if (isCrossfade && player != null && crossfadeDurationMs > 0) {
+        if (isCrossfade && player != null && crossfadeDurationMs > 0 && startPositionMs <= 0L) {
             startCrossfade(url, crossfadeDurationMs);
         } else {
-            startPlayback(url);
+            startPlayback(url, startPositionMs);
         }
     }
 
     private void startPlayback(String url) {
-        releasePlayers();
+        startPlayback(url, 0L);
+    }
+
+    private void startPlayback(String url, long startPositionMs) {
+        releaseCrossfade();
+        stopPositionTicker();
+        currentUrl = url;
         startReported = false;
-        cachedPositionMs = 0;
+        long safeStart = Math.max(0L, startPositionMs);
+        cachedPositionMs = safeStart;
         cachedDurationMs = 0;
         try {
-            player = buildPlayer();
+            acquireLocks();
+            if (player == null) {
+                player = buildPlayer();
+            } else {
+                player.stop();
+                player.setVolume(currentVolume);
+                // startCrossfade() detaches mainListener from the outgoing
+                // player. Reusing that player (a skip or a retry mid-fade)
+                // left it deaf: no auto-advance at the end, no error retry.
+                player.removeListener(mainListener);
+            }
             player.addListener(mainListener);
             MediaItem mediaItem = new MediaItem.Builder()
                     .setUri(url)
                     .build();
-            player.setMediaItem(mediaItem);
+            player.setMediaItem(mediaItem, safeStart);
             player.setPlayWhenReady(true);
             player.prepare();
+            cachedIsPlaying = true;
             startPositionTicker();
         } catch (Exception e) {
             dbg("startPlayback EXCEPTION: " + e);
+            releasePlayers();
             onTrackFinished(true, false);
         }
     }
@@ -554,6 +932,7 @@ public class MediaPlaybackService extends Service {
             if (player != null) player.removeListener(mainListener);
 
             releaseCrossfade();
+            acquireLocks();
             crossfadePlayer = buildPlayer();
             crossfadePlayer.setVolume(0f);
             crossfadeListener = new Player.Listener() {
@@ -571,6 +950,11 @@ public class MediaPlaybackService extends Service {
                 @Override
                 public void onPlayerError(PlaybackException error) {
                     dbg("crossfade error: " + error.getErrorCodeName());
+                    lastErrorWasConnectivity = isConnectivityError(error);
+                    releaseCrossfade();
+                    // cachedPositionMs still holds the outgoing song's
+                    // playhead; the retry must start the new track at 0.
+                    cachedPositionMs = 0;
                     onTrackFinished(true, false);
                 }
             };
@@ -581,9 +965,10 @@ public class MediaPlaybackService extends Service {
             crossfadePlayer.setMediaItem(mediaItem);
             crossfadePlayer.setPlayWhenReady(true);
             crossfadePlayer.prepare();
+            startPositionTicker();
         } catch (Exception e) {
             dbg("startCrossfade EXCEPTION: " + e);
-            startPlayback(url);
+            startPlayback(url, 0L);
         }
     }
 
@@ -596,8 +981,20 @@ public class MediaPlaybackService extends Service {
 
     private void rampCrossfade(final int durMs) {
         cancelCrossfadeRamp();
-        final int steps = 40;
-        final int interval = Math.max(10, durMs / steps);
+        // Fit the fade into what is left of the outgoing song. The incoming
+        // stream may take a moment to buffer, and a full-length ramp started
+        // late got cut off mid-fade when the old track hit its end.
+        long fadeMs = durMs;
+        try {
+            if (player != null && player.getDuration() != C.TIME_UNSET) {
+                long remaining = player.getDuration() - player.getCurrentPosition();
+                if (remaining > 0) fadeMs = Math.min(fadeMs, remaining);
+            }
+        } catch (Exception ignored) {}
+        fadeMs = Math.max(300L, fadeMs);
+        // ~30 ms steps: fine enough that the volume change is inaudible as steps.
+        final int interval = 30;
+        final int steps = (int) Math.max(10L, fadeMs / interval);
         final float target = currentVolume;
         final int[] step = {0};
         final Runnable ramp = new Runnable() {
@@ -654,27 +1051,47 @@ public class MediaPlaybackService extends Service {
         positionTicker = new Runnable() {
             @Override
             public void run() {
+                boolean keepTicking = false;
                 try {
-                    ExoPlayer source = (crossfadeRamp != null && crossfadePlayer != null)
-                            ? crossfadePlayer : player;
-                    if (source != null) {
-                        cachedIsPlaying = source.getPlayWhenReady()
-                                && source.getPlaybackState() != Player.STATE_ENDED
-                                && source.getPlaybackState() != Player.STATE_IDLE;
-                        long pos = source.getCurrentPosition();
-                        long dur = source.getDuration();
-                        cachedPositionMs = pos < 0 ? 0 : pos;
-                        long validDur = (dur == C.TIME_UNSET || dur < 0) ? 0 : dur;
-                        if (validDur > 0 && validDur != cachedDurationMs) {
-                            cachedDurationMs = validDur;
-                            MainActivity activity = MainActivity.getInstance();
-                            if (activity != null) {
-                                activity.updateNativeDuration(validDur);
+                    if (crossfadePlayer != null && crossfadeRamp == null) {
+                        PlaybackBridge bridge = PlaybackBridge.getInstance();
+                        if (bridge != null) {
+                            bridge.notifyTick(0L, 0L, true, true);
+                        }
+                        keepTicking = true;
+                    } else {
+                        ExoPlayer source = (crossfadeRamp != null && crossfadePlayer != null)
+                                ? crossfadePlayer : player;
+                        if (source != null) {
+                            int state = source.getPlaybackState();
+                            boolean active = source.getPlayWhenReady()
+                                    && state != Player.STATE_ENDED
+                                    && state != Player.STATE_IDLE;
+                            boolean buffering = state == Player.STATE_BUFFERING;
+                            cachedIsPlaying = active;
+                            long pos = source.getCurrentPosition();
+                            long dur = source.getDuration();
+                            cachedPositionMs = pos < 0 ? 0 : pos;
+                            long validDur = (dur == C.TIME_UNSET || dur < 0) ? 0 : dur;
+                            PlaybackBridge bridge = PlaybackBridge.getInstance();
+                            if (validDur > 0 && validDur != cachedDurationMs) {
+                                cachedDurationMs = validDur;
+                                if (bridge != null) {
+                                    bridge.updateNativeDuration(validDur);
+                                }
                             }
+                            if (bridge != null) {
+                                bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, buffering);
+                            }
+                            keepTicking = active || crossfadeRamp != null;
                         }
                     }
                 } catch (Exception ignored) {}
-                mainHandler.postDelayed(this, 250);
+                if (keepTicking) {
+                    mainHandler.postDelayed(this, 250);
+                } else {
+                    positionTicker = null;
+                }
             }
         };
         mainHandler.post(positionTicker);
@@ -729,21 +1146,34 @@ public class MediaPlaybackService extends Service {
             return;
         }
 
-        if (currentUrl != null && sameTrackRetries < MAX_SAME_TRACK_RETRIES) {
+        final boolean connectivity = isError && lastErrorWasConnectivity;
+        final boolean freshUrl = !isError || lastErrorNeedsFreshUrl;
+        lastErrorWasConnectivity = false;
+        lastErrorNeedsFreshUrl = true;
+        int maxRetries = connectivity ? MAX_CONNECTIVITY_RETRIES : MAX_SAME_TRACK_RETRIES;
+        if (currentUrl != null && sameTrackRetries < maxRetries) {
             sameTrackRetries++;
-            // Append refresh=1 to force backend cache eviction on retry
             String retryUrl = currentUrl;
-            if (!retryUrl.contains("refresh=1") && !retryUrl.contains("nocache=1")) {
+            // A dead connection says nothing about the resolved stream URL, so
+            // only a real stream failure forces the backend to re-resolve.
+            if (!connectivity && freshUrl && !retryUrl.contains("refresh=1") && !retryUrl.contains("nocache=1")) {
                 retryUrl += (retryUrl.contains("?") ? "&" : "?") + "refresh=1";
             }
             final String urlToPlay = retryUrl;
+            // Pick up where the error hit instead of restarting the song.
+            final long resumeAt = isError ? cachedPositionMs : 0L;
             scheduleAction(new Runnable() {
-                @Override public void run() { startPlayback(urlToPlay); }
-            });
+                @Override public void run() { startPlayback(urlToPlay, resumeAt); }
+            }, connectivity ? Math.min(5000L, RETRY_DELAY_MS * sameTrackRetries) : RETRY_DELAY_MS);
             return;
         }
 
         sameTrackRetries = 0;
+        if (connectivity) {
+            // Still offline: stop here, keep the playhead, let Play resume.
+            onPlaybackStalled();
+            return;
+        }
         consecutiveSkips++;
         if (consecutiveSkips > MAX_CONSECUTIVE_SKIPS) {
             consecutiveSkips = 0;
@@ -757,65 +1187,59 @@ public class MediaPlaybackService extends Service {
     }
 
     private void scheduleAction(Runnable r) {
+        scheduleAction(r, RETRY_DELAY_MS);
+    }
+
+    private void scheduleAction(Runnable r, long delayMs) {
         pendingAction = r;
-        mainHandler.postDelayed(r, RETRY_DELAY_MS);
+        mainHandler.postDelayed(r, delayMs);
+    }
+
+    /** False after a fatal error released the player (e.g. a stalled stream). */
+    public boolean hasPlayer() {
+        return player != null;
     }
 
     private void advanceToNext() {
-        MainActivity activity = MainActivity.getInstance();
-        if (activity == null) return;
+        PlaybackBridge bridge = PlaybackBridge.getInstance();
+        if (bridge == null) return;
 
-        PlaybackQueue.Result result = activity.consumeNextTrackInfo();
+        PlaybackQueue.Result result = bridge.consumeNextTrackInfo();
 
         if (result.outcome == PlaybackQueue.Outcome.TRACK && result.track != null
                 && !result.track.streamUrl.isEmpty()) {
             dbg("advance -> native nextId=" + result.track.trackId);
             rememberNativelyPlayed(result.track.trackId);
-            activity.applyPendingNextMetadata(result.track);
-            startPlayback(result.track.streamUrl);
-            notifyJsOfAdvance(result.track);
+            bridge.updateMetadataFromService(result.track);
+            startPlayback(result.track.streamUrl, 0L);
+            bridge.notifyAdvanced(result.track);
             return;
         }
 
         if (result.outcome == PlaybackQueue.Outcome.STOP) {
-            // Autoplay is off and the queue is done. Stop cleanly rather than
-            // surprising the user with a song they never chose.
             dbg("advance -> queue exhausted and autoplay off, stopping");
             onPlaybackFinished();
             return;
         }
 
-        // When queue is empty and WebView JS may be frozen (screen off doze mode),
-        // native Java background thread fetches the next radio track directly over HTTP!
         dbg("advance -> no pre-fetched native next, fetching radio in native Java background thread");
         fetchRadioAndPlayNatively();
     }
 
-    // ------------------------------------------------------- transport controls
-    //
-    // Notification buttons, lock-screen controls, Bluetooth and car head units
-    // all land here. They used to be forwarded into the WebView as
-    // `playNext()` / `playPrev()` / `togglePlay()`, which meant they only
-    // worked while the WebView happened to be running: with the screen off the
-    // calls were queued instead of executed, so the button did nothing at the
-    // time and then every queued skip fired at once when the app was reopened.
-    // Native now acts on the player immediately and tells JS afterwards, so the
-    // UI catches up whenever it next runs.
-
     public void skipToNext() {
         runOnPlayer(new Runnable() {
             @Override public void run() {
-                MainActivity activity = MainActivity.getInstance();
-                if (activity == null) return;
+                PlaybackBridge bridge = PlaybackBridge.getInstance();
+                if (bridge == null) return;
                 dbg("transport: next");
                 cancelPendingAction();
-                PlaybackQueue.Result r = activity.getPlaybackQueue().skipNext();
+                PlaybackQueue.Result r = bridge.getPlaybackQueue().skipNext();
                 if (r.outcome == PlaybackQueue.Outcome.TRACK && r.track != null
                         && !r.track.streamUrl.isEmpty()) {
                     rememberNativelyPlayed(r.track.trackId);
-                    activity.applyPendingNextMetadata(r.track);
-                    startPlayback(r.track.streamUrl);
-                    notifyJsOfAdvance(r.track);
+                    bridge.updateMetadataFromService(r.track);
+                    startPlayback(r.track.streamUrl, 0L);
+                    bridge.notifyAdvanced(r.track);
                 } else if (r.outcome == PlaybackQueue.Outcome.RADIO) {
                     fetchRadioAndPlayNatively();
                 } else {
@@ -828,30 +1252,60 @@ public class MediaPlaybackService extends Service {
     public void skipToPrevious() {
         runOnPlayer(new Runnable() {
             @Override public void run() {
-                MainActivity activity = MainActivity.getInstance();
-                if (activity == null) return;
-                // Match the in-app button: past the first few seconds, Previous
-                // restarts the current track rather than leaving it.
+                PlaybackBridge bridge = PlaybackBridge.getInstance();
+                if (bridge == null) return;
                 if (player != null && cachedPositionMs > 3000) {
                     dbg("transport: prev -> restart");
                     player.seekTo(0);
+                    cachedPositionMs = 0;
                     player.setPlayWhenReady(true);
+                    bridge.publishPlaybackState(true, 0, cachedDurationMs);
                     return;
                 }
-                PlaybackQueue.Track prev = activity.getPlaybackQueue().skipPrevious();
+                PlaybackQueue.Track prev = bridge.getPlaybackQueue().skipPrevious();
                 if (prev == null || prev.streamUrl.isEmpty()) {
                     dbg("transport: prev -> no history, restart");
                     if (player != null) {
                         player.seekTo(0);
+                        cachedPositionMs = 0;
                         player.setPlayWhenReady(true);
+                        bridge.publishPlaybackState(true, 0, cachedDurationMs);
                     }
                     return;
                 }
                 dbg("transport: prev -> " + prev.trackId);
                 cancelPendingAction();
-                activity.applyPendingNextMetadata(prev);
-                startPlayback(prev.streamUrl);
-                notifyJs("_onNativeWentBack", jsonQuote(prev.trackId) + ", " + trackJson(prev));
+                bridge.updateMetadataFromService(prev);
+                startPlayback(prev.streamUrl, 0L);
+                bridge.notifyWentBack(prev);
+            }
+        });
+    }
+
+    public void playOnly() {
+        runOnPlayer(new Runnable() {
+            @Override public void run() {
+                if (player == null) return;
+                resumePlayback();
+                PlaybackBridge bridge = PlaybackBridge.getInstance();
+                if (bridge != null) {
+                    bridge.publishPlaybackState(true, cachedPositionMs, cachedDurationMs);
+                    bridge.notifyPlaybackToggled(true);
+                }
+            }
+        });
+    }
+
+    public void pauseOnly() {
+        runOnPlayer(new Runnable() {
+            @Override public void run() {
+                if (player == null) return;
+                pausePlayback();
+                PlaybackBridge bridge = PlaybackBridge.getInstance();
+                if (bridge != null) {
+                    bridge.publishPlaybackState(false, cachedPositionMs, cachedDurationMs);
+                    bridge.notifyPlaybackToggled(false);
+                }
             }
         });
     }
@@ -860,23 +1314,19 @@ public class MediaPlaybackService extends Service {
         runOnPlayer(new Runnable() {
             @Override public void run() {
                 if (player == null) {
-                    // Nothing loaded. Reporting "playing" here flipped the
-                    // notification to a pause icon while the device stayed
-                    // silent, and the user had to press twice to recover.
                     dbg("transport: toggle ignored, no player");
                     return;
                 }
                 boolean playing = player.getPlayWhenReady();
                 dbg("transport: toggle -> " + (playing ? "pause" : "play"));
                 if (playing) pausePlayback(); else resumePlayback();
-                // Report the state actually observed after the call.
                 boolean nowPlaying = player.getPlayWhenReady();
-                MainActivity activity = MainActivity.getInstance();
-                if (activity != null) {
-                    activity.publishPlaybackState(nowPlaying, cachedPositionMs, cachedDurationMs);
+                PlaybackBridge bridge = PlaybackBridge.getInstance();
+                if (bridge != null) {
+                    bridge.publishPlaybackState(nowPlaying, cachedPositionMs, cachedDurationMs);
+                    bridge.notifyPlaybackToggled(nowPlaying);
                 }
                 cachedIsPlaying = nowPlaying;
-                notifyJs("_onNativePlaybackToggled", String.valueOf(nowPlaying));
             }
         });
     }
@@ -890,77 +1340,83 @@ public class MediaPlaybackService extends Service {
         consecutiveSkips = 0;
     }
 
-    /**
-     * Hands JS the whole track, not just its id. When native picks a song JS has
-     * never seen (its own radio fetch), an id alone could not be resolved, so JS
-     * silently kept the previous track as "current" — the UI, the queue and the
-     * notification then disagreed about what was playing.
-     */
-    private static String trackJson(PlaybackQueue.Track t) {
-        try {
-            return new org.json.JSONObject()
-                    .put("id", t.trackId)
-                    .put("title", t.title)
-                    .put("artist", t.artist)
-                    .put("thumbnail", t.thumbnail)
-                    .toString();
-        } catch (org.json.JSONException e) {
-            return "null";
+    private void onPlaybackFinished() {
+        pausePlayback();
+        PlaybackBridge bridge = PlaybackBridge.getInstance();
+        if (bridge != null) {
+            bridge.publishPlaybackState(false, cachedPositionMs, cachedDurationMs);
+            bridge.notifyPlaybackFinished();
         }
     }
 
-    private void notifyJsOfAdvance(PlaybackQueue.Track t) {
-        notifyJs("_onNativeAdvanced", jsonQuote(t.trackId) + ", " + trackJson(t));
-    }
+    private static final java.util.regex.Pattern AI_MUSIC_PATTERN = java.util.regex.Pattern.compile(
+            "(?:\\b(?:suno(?:\\s*ai)?|udio(?:\\s*ai)?|riffusion|musicgen|boomy|mubert|soundraw|elevenlabs|aimusic)\\b"
+                    + "|\\ba\\.?i\\.?[\\s\\-_]+(?:music|generated|cover|covers|song|songs|version|vocals?|voice|remix|parody|band|singer|artist|slop|tracks?|mix|radio|beats?|lo[\\-\\s]?fi|jazz|rock|metal|pop|rap|blues|country|soul|funk|synthwave|ambient|chill|records|tunes|sounds?|melod(?:y|ies))\\b"
+                    + "|\\b(?:made|created|generated|sung|performed)\\s+(?:with|by|using)\\s+a\\.?i\\.?\\b"
+                    + "|\\b(?:cover|song|music|version|vocals?|voice|remix|beats?)\\s+(?:by\\s+)?a\\.?i\\.?\\b"
+                    + "|[\\(\\[\\|]\\s*a\\.?i\\.?\\s*[\\)\\]\\|\\-])",
+            java.util.regex.Pattern.CASE_INSENSITIVE
+    );
 
-    private void onPlaybackFinished() {
-        pausePlayback();
-        notifyJs("_onPlaybackFinished", "");
-    }
-
-    /** Invokes Player.<fn>(args) in the WebView if the player is loaded. */
-    private void notifyJs(String fn, String args) {
-        MainActivity activity = MainActivity.getInstance();
-        if (activity == null) return;
-        activity.triggerJsEvent(
-                "if (typeof Player !== 'undefined' && Player." + fn + ") {"
-                + " Player." + fn + "(" + args + "); }");
+    private static boolean isLikelyAiTrack(String title, String artist) {
+        String combined = ((title != null ? title : "") + " " + (artist != null ? artist : "")).trim();
+        return !combined.isEmpty() && AI_MUSIC_PATTERN.matcher(combined).find();
     }
 
     private void fetchRadioAndPlayNatively() {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                java.net.HttpURLConnection conn = null;
                 try {
                     if (currentUrl == null) return;
                     final String shortIdStr = shortId(currentUrl);
                     rememberNativelyPlayed(shortIdStr);
 
                     StringBuilder excluded = new StringBuilder();
-                    for (String pid : nativelyPlayedTrackIds) {
+                    java.util.Set<String> playedSnapshot;
+                    synchronized (nativelyPlayedTrackIds) {
+                        playedSnapshot = new java.util.HashSet<>(nativelyPlayedTrackIds);
+                    }
+                    for (String pid : playedSnapshot) {
                         if (excluded.length() > 0) excluded.append(",");
                         excluded.append(pid);
                     }
 
-                    String u = "http://127.0.0.1:5000/api/radio?id=" + java.net.URLEncoder.encode(shortIdStr, "UTF-8")
+                    PlaybackBridge bridge = PlaybackBridge.getInstance();
+                    final String base = (bridge != null) ? bridge.getApiBaseUrl() : "http://127.0.0.1:5000";
+                    String curTitle = (bridge != null && bridge.getCurrentTitle() != null) ? bridge.getCurrentTitle() : "";
+                    String curArtist = (bridge != null && bridge.getCurrentArtist() != null) ? bridge.getCurrentArtist() : "";
+                    String u = base + "/api/radio?id=" + java.net.URLEncoder.encode(shortIdStr, "UTF-8")
                             + "&excludeIds=" + java.net.URLEncoder.encode(excluded.toString(), "UTF-8");
-                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+                    if (!curTitle.isEmpty()) {
+                        u += "&title=" + java.net.URLEncoder.encode(curTitle, "UTF-8");
+                    }
+                    if (!curArtist.isEmpty()) {
+                        u += "&artist=" + java.net.URLEncoder.encode(curArtist, "UTF-8");
+                    }
+                    conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
                     conn.setConnectTimeout(6000);
                     conn.setReadTimeout(6000);
                     if (conn.getResponseCode() == 200) {
-                        java.io.InputStream is = conn.getInputStream();
-                        java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(is, "UTF-8"));
                         StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = reader.readLine()) != null) sb.append(line);
-                        reader.close();
+                        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                            String line;
+                            while ((line = reader.readLine()) != null) sb.append(line);
+                        }
 
                         org.json.JSONArray arr = new org.json.JSONArray(sb.toString());
                         org.json.JSONObject objToPlay = null;
                         for (int i = 0; i < arr.length(); i++) {
                             org.json.JSONObject candidate = arr.getJSONObject(i);
                             String cid = candidate.optString("id");
-                            if (cid != null && !cid.isEmpty() && !cid.equals(shortIdStr) && !nativelyPlayedTrackIds.contains(cid)) {
+                            String cTitle = candidate.optString("title", "");
+                            String cArtist = candidate.optJSONObject("channel") != null
+                                    ? candidate.optJSONObject("channel").optString("name", "")
+                                    : candidate.optString("artist", "");
+                            if (isLikelyAiTrack(cTitle, cArtist)) continue;
+                            if (cid != null && !cid.isEmpty() && !cid.equals(shortIdStr) && !playedSnapshot.contains(cid)) {
                                 objToPlay = candidate;
                                 break;
                             }
@@ -969,6 +1425,11 @@ public class MediaPlaybackService extends Service {
                             for (int i = 0; i < arr.length(); i++) {
                                 org.json.JSONObject candidate = arr.getJSONObject(i);
                                 String cid = candidate.optString("id");
+                                String cTitle = candidate.optString("title", "");
+                                String cArtist = candidate.optJSONObject("channel") != null
+                                        ? candidate.optJSONObject("channel").optString("name", "")
+                                        : candidate.optString("artist", "");
+                                if (isLikelyAiTrack(cTitle, cArtist)) continue;
                                 if (cid != null && !cid.isEmpty() && !cid.equals(shortIdStr)) {
                                     objToPlay = candidate;
                                     break;
@@ -982,20 +1443,20 @@ public class MediaPlaybackService extends Service {
                             final String title = objToPlay.optString("title", "");
                             final String artist = objToPlay.optJSONObject("channel") != null ? objToPlay.optJSONObject("channel").optString("name", "") : objToPlay.optString("artist", "");
                             final String thumb = objToPlay.optString("thumbnail", "");
-                            final String streamUrl = "http://127.0.0.1:5000/api/stream?id=" + nextId;
+                            final String streamUrl = base + "/api/stream?id=" + java.net.URLEncoder.encode(nextId, "UTF-8");
 
                             mainHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
                                     dbg("native radio advance -> id=" + nextId);
-                                    MainActivity activity = MainActivity.getInstance();
-                                    if (activity != null) {
+                                    PlaybackBridge bridge = PlaybackBridge.getInstance();
+                                    if (bridge != null) {
                                         PlaybackQueue.Track picked = new PlaybackQueue.Track(
                                                 nextId, streamUrl, title, artist, thumb);
-                                        activity.applyPendingNextMetadata(picked);
-                                        notifyJsOfAdvance(picked);
+                                        bridge.applyPendingNextMetadata(picked);
+                                        bridge.notifyAdvanced(picked);
                                     }
-                                    startPlayback(streamUrl);
+                                    startPlayback(streamUrl, 0L);
                                 }
                             });
                             return;
@@ -1003,13 +1464,14 @@ public class MediaPlaybackService extends Service {
                     }
                 } catch (Exception e) {
                     dbg("fetchRadioAndPlayNatively EXCEPTION: " + e);
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
 
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        MainActivity activity = MainActivity.getInstance();
-                        if (activity != null) activity.triggerJsEvent("playNext()");
+                        onPlaybackFinished();
                     }
                 });
             }
@@ -1019,15 +1481,33 @@ public class MediaPlaybackService extends Service {
 
     private void onPlaybackStalled() {
         dbg("STALLED (too many consecutive failures) — stopping");
-        notifyJs("_onPlaybackStalled", "");
+        releaseLocks();
+        stopPositionTicker();
+        cachedIsPlaying = false;
+        PlaybackBridge bridge = PlaybackBridge.getInstance();
+        if (bridge != null) {
+            bridge.publishPlaybackState(false, cachedPositionMs, cachedDurationMs);
+            bridge.notifyPlaybackStalled();
+        }
     }
 
     // ----------------------------------------------------------- transport
     public void pausePlayback() {
         runOnPlayer(new Runnable() {
             @Override public void run() {
-                if (player != null) player.setPlayWhenReady(false);
+                // Pausing during a retry back-off must not be undone by the retry.
+                if (pendingAction != null) {
+                    mainHandler.removeCallbacks(pendingAction);
+                    pendingAction = null;
+                }
+                if (player != null) {
+                    cachedPositionMs = Math.max(0, player.getCurrentPosition());
+                    player.setPlayWhenReady(false);
+                }
                 if (crossfadePlayer != null) crossfadePlayer.setPlayWhenReady(false);
+                cachedIsPlaying = false;
+                stopPositionTicker();
+                releaseLocks();
             }
         });
     }
@@ -1035,6 +1515,7 @@ public class MediaPlaybackService extends Service {
     public void resumePlayback() {
         runOnPlayer(new Runnable() {
             @Override public void run() {
+                acquireLocks();
                 if (player != null) {
                     // A track that ran to its end leaves ExoPlayer parked in
                     // STATE_ENDED, where playWhenReady alone cannot restart it.
@@ -1044,8 +1525,10 @@ public class MediaPlaybackService extends Service {
                         player.seekTo(0);
                     }
                     player.setPlayWhenReady(true);
+                    cachedIsPlaying = true;
                 }
                 if (crossfadePlayer != null) crossfadePlayer.setPlayWhenReady(true);
+                startPositionTicker();
             }
         });
     }
@@ -1054,7 +1537,15 @@ public class MediaPlaybackService extends Service {
         runOnPlayer(new Runnable() {
             @Override public void run() {
                 if (player != null) {
-                    try { player.seekTo(positionMs); } catch (Exception ignored) {}
+                    try {
+                        player.seekTo(positionMs);
+                        cachedPositionMs = Math.max(0, positionMs);
+                        PlaybackBridge bridge = PlaybackBridge.getInstance();
+                        if (bridge != null) {
+                            bridge.publishPlaybackState(cachedIsPlaying, cachedPositionMs, cachedDurationMs);
+                            bridge.notifyTick(cachedPositionMs, cachedDurationMs, cachedIsPlaying, false);
+                        }
+                    } catch (Exception ignored) {}
                 }
             }
         });
@@ -1131,26 +1622,6 @@ public class MediaPlaybackService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
-    }
-
-    private static String jsonQuote(String s) {
-        if (s == null) return "null";
-        StringBuilder sb = new StringBuilder("\"");
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '\\': sb.append("\\\\"); break;
-                case '"': sb.append("\\\""); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
-                    else sb.append(c);
-            }
-        }
-        sb.append("\"");
-        return sb.toString();
     }
 
 }

@@ -1,0 +1,89 @@
+{
+  "name": "vamus-desktop",
+  "version": "1.0.0",
+  "description": "Vamus desktop shell — Electron window around the Vamus SPA and its local Flask backend.",
+  "private": true,
+  "author": "vasosofuji",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "backend": "pyinstaller --noconfirm --distpath dist-backend --workpath build-backend backend.spec",
+    "pack": "npm run backend && electron-builder --dir",
+    "dist": "npm run backend && electron-builder",
+    "release": "npm run backend && electron-builder --publish always"
+  },
+  "devDependencies": {
+    "electron": "^43.0.0",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "com.matej.vamus",
+    "productName": "Vamus",
+    "copyright": "Copyright © 2026 vasosofuji",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "updater.js",
+      "loading.html",
+      "package.json",
+      "node_modules/**/*"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "vasosofuji",
+        "repo": "vamus-apk"
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "../app/src/main/assets/public",
+        "to": "public"
+      },
+      {
+        "from": "dist-backend/vamus-backend",
+        "to": "backend"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "shortcutName": "Vamus"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.music",
+      "icon": "build/icon.png"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Audio",
+      "icon": "build/icon.png"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.9"
+  }
+}
