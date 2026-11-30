@@ -65,6 +65,14 @@ class AudioController(
     private val playedTitles = LinkedHashSet<String>()
     private val playedFingerprints = LinkedHashSet<String>()
     private var radioJob: Job? = null
+    // Autoplay station. Every radio pick used to seed the next fetch, so the
+    // music random-walked away from what the user chose within a few songs.
+    // Now one station is built from the last song the user actually picked
+    // (the anchor) and consumed in order; it is only re-seeded when it runs dry.
+    private var radioAnchorId: String? = null
+    private var radioStationSeedId: String? = null
+    private val radioStation = ArrayDeque<Track>()
+    private val radioPickIds = LinkedHashSet<String>()
     private var crossfadeTriggeredForId: String? = null
     private var precachedHintId: String? = null
     private var lastCloudPushMs: Long = 0L
@@ -73,6 +81,7 @@ class AudioController(
 
     fun attachToBridge() {
         syncApiBaseUrl()
+        syncCrossfadePrefs()
         val bridge = PlaybackBridge.getInstance() ?: return
         bridge.setListener(this)
         restoreFromNative(bridge)
@@ -145,7 +154,8 @@ class AudioController(
         contextTracks: List<Track> = emptyList(),
         fromHistory: Boolean = false,
         isCrossfade: Boolean = false,
-        seekToSec: Int = 0
+        seekToSec: Int = 0,
+        quickFade: Boolean = false
     ) {
         val current = _state.value
         val newHistory = if (!fromHistory && current.currentTrack != null && current.currentTrack.id != track.id) {
@@ -193,6 +203,9 @@ class AudioController(
         userStore.recordRecentlyPlayed(track)
 
         val settings = userStore.state.value.settings
+        // A skip blends quickly; a full-length fade on every tap feels laggy.
+        val fadeMs = if (quickFade) minOf(settings.crossfadeDurationSec * 1000, 3000)
+            else settings.crossfadeDurationSec * 1000
         val bridge = PlaybackBridge.getInstance()
         val nativeTrack = track.toNativeTrack()
         bridge?.updateMetadata(track.title, track.artist, track.thumbnail, durationHintMs)
@@ -203,7 +216,7 @@ class AudioController(
             nativeTrack,
             fromHistory,
             isCrossfade && settings.crossfadeEnabled && startPosMs <= 0L,
-            settings.crossfadeDurationSec * 1000,
+            fadeMs,
             startPosMs
         )
 
@@ -258,6 +271,10 @@ class AudioController(
     fun playNext(isCrossfade: Boolean = false, manual: Boolean = true) {
         val s = _state.value
         val cur = s.currentTrack
+        val settings = userStore.state.value.settings
+        val quickFade = manual && !isCrossfade && settings.crossfadeEnabled && settings.crossfadeOnSkip
+        @Suppress("NAME_SHADOWING")
+        val isCrossfade = isCrossfade || quickFade
 
         if (s.repeatMode == RepeatMode.ONE && cur != null && !manual && !isCrossfade) {
             seekTo(0)
@@ -267,27 +284,27 @@ class AudioController(
 
         if (s.queue.isNotEmpty()) {
             val next = s.queue.first()
-            playTrack(next, isCrossfade = isCrossfade)
+            playTrack(next, isCrossfade = isCrossfade, quickFade = quickFade)
             return
         }
 
         if (s.repeatMode == RepeatMode.ALL && s.originalQueue.isNotEmpty()) {
             val list = if (s.shuffle) s.originalQueue.shuffled() else s.originalQueue
-            playTrack(list.first(), contextTracks = list, isCrossfade = isCrossfade)
+            playTrack(list.first(), contextTracks = list, isCrossfade = isCrossfade, quickFade = quickFade)
             return
         }
 
         val autoplay = userStore.state.value.settings.autoplayEnabled
         if (autoplay) {
             s.nextAutoTrack?.let { auto ->
-                playTrack(auto, isCrossfade = isCrossfade)
+                playTrack(auto, isCrossfade = isCrossfade, quickFade = quickFade)
                 return
             }
             if (cur != null) {
                 scope.launch {
                     val fetched = fetchNextRadioTrack(cur)
                     if (fetched != null) {
-                        playTrack(fetched, isCrossfade = isCrossfade)
+                        playTrack(fetched, isCrossfade = isCrossfade, quickFade = quickFade)
                     } else {
                         onToast("No more tracks in queue")
                     }
@@ -367,7 +384,17 @@ class AudioController(
     }
 
     fun syncSettingsToBridge() {
+        syncCrossfadePrefs()
         syncBridgeQueue()
+    }
+
+    private fun syncCrossfadePrefs() {
+        val st = userStore.state.value.settings
+        MediaPlaybackService.setCrossfadePrefs(
+            st.crossfadeEnabled,
+            st.crossfadeDurationSec * 1000,
+            st.crossfadeCurve.wire
+        )
     }
 
     private fun syncBridgeQueue() {
@@ -402,6 +429,8 @@ class AudioController(
         if (s.repeatMode == RepeatMode.ALL && s.originalQueue.isNotEmpty()) return
 
         if (!userStore.state.value.settings.autoplayEnabled) return
+        // Keep an autoplay pick that is already lined up (and pre-cached).
+        if (s.nextAutoTrack != null) return
         radioJob?.cancel()
         radioJob = scope.launch {
             val picked = fetchNextRadioTrack(cur)
@@ -426,21 +455,64 @@ class AudioController(
     }
 
     private suspend fun fetchNextRadioTrack(seed: Track): Track? {
-        val candidates = api.getRadio(
+        val anchorId = radioAnchorId ?: seed.id
+        val anchor = if (anchorId == seed.id) seed else
+            (_state.value.history + userStore.state.value.recentlyPlayed).firstOrNull { it.id == anchorId } ?: seed
+        if (radioStationSeedId != anchor.id) {
+            refillStation(anchor)
+        }
+        pickFromStation(seed)?.let { return it }
+        // Station used up: start a new one from the song playing now, which is
+        // still in the same neighbourhood as the original pick.
+        if (seed.id != radioStationSeedId) {
+            radioAnchorId = seed.id
+            refillStation(seed)
+            pickFromStation(seed)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun refillStation(seed: Track) {
+        val fetched = api.getRadio(
             seed = seed,
             excludeIds = playedSessionIds,
             excludeTitles = playedTitles
-        ).filterNot { it.isLikelyAiMusic() }
-        if (candidates.isEmpty()) return null
-        val fresh = candidates.firstOrNull { cand ->
+        )
+        radioStationSeedId = seed.id
+        radioStation.clear()
+        radioStation.addAll(fetched)
+    }
+
+    /**
+     * Next station song that isn't junk and hasn't been heard recently.
+     * Songs already played this session are never repeated; songs from the
+     * saved Recently Played list are only used once nothing fresh is left.
+     */
+    private fun pickFromStation(seed: Track): Track? {
+        val recent = userStore.state.value.recentlyPlayed
+        val recentIds = recent.mapTo(HashSet()) { it.id }
+        val recentPrints = recent.mapTo(HashSet()) { getSongFingerprint(it) }
+        val usable = radioStation.filter { cand ->
             cand.id != seed.id &&
                 cand.id !in playedSessionIds &&
-                getSongFingerprint(cand) !in playedFingerprints
+                getSongFingerprint(cand) !in playedFingerprints &&
+                !cand.isLikelyAiMusic() &&
+                // Same bounds as the server: no skits, no hour-long mixes.
+                (cand.durationSec <= 0 || cand.durationSec in 60..900)
         }
-        return fresh ?: candidates.firstOrNull { it.id != seed.id }
+        val pick = usable.firstOrNull { it.id !in recentIds && getSongFingerprint(it) !in recentPrints }
+            ?: usable.firstOrNull()
+            ?: return null
+        radioStation.remove(pick)
+        radioPickIds.add(pick.id)
+        while (radioPickIds.size > 200) radioPickIds.remove(radioPickIds.first())
+        return pick
     }
 
     private fun rememberPlayed(track: Track) {
+        // Anything the user picked themselves (not an autoplay pick) anchors
+        // the next autoplay station.
+        if (track.id !in radioPickIds) radioAnchorId = track.id
         playedSessionIds.add(track.id)
         playedTitles.add(normalizeSongTitle(track.title).ifBlank { track.title })
         playedFingerprints.add(getSongFingerprint(track))

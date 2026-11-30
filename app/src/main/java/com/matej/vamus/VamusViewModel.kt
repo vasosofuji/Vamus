@@ -616,10 +616,21 @@ class VamusViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCrossfadeEnabled(enabled: Boolean) {
         userStore.updateSettings { it.copy(crossfadeEnabled = enabled) }
+        audio.syncSettingsToBridge()
     }
 
     fun setCrossfadeDuration(seconds: Int) {
         userStore.updateSettings { it.copy(crossfadeDurationSec = seconds.coerceIn(1, 12)) }
+        audio.syncSettingsToBridge()
+    }
+
+    fun setCrossfadeCurve(curve: CrossfadeCurve) {
+        userStore.updateSettings { it.copy(crossfadeCurve = curve) }
+        audio.syncSettingsToBridge()
+    }
+
+    fun setCrossfadeOnSkip(enabled: Boolean) {
+        userStore.updateSettings { it.copy(crossfadeOnSkip = enabled) }
     }
 
     fun setDevModeEnabled(enabled: Boolean) {
@@ -716,8 +727,18 @@ class VamusViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- In-App Updates ----
 
+    private var lastUpdateCheckMs = 0L
+
+    /** Music apps sit in the background for days; re-check when one is reopened. */
+    fun checkForUpdatesIfStale(activity: Activity) {
+        if (lastUpdateCheckMs == 0L) return // the launch check hasn't run yet
+        if (System.currentTimeMillis() - lastUpdateCheckMs < 12 * 60 * 60 * 1000L) return
+        checkForUpdates(activity, silent = true)
+    }
+
     fun checkForUpdates(activity: Activity, silent: Boolean = false) {
         if (_updateState.value.isChecking) return
+        lastUpdateCheckMs = System.currentTimeMillis()
         _updateState.update { it.copy(isChecking = true, error = null) }
         val installedCode = BuildConfig.VERSION_CODE.toLong()
         UpdateManager.checkForUpdate(activity, installedCode) { rawJson ->

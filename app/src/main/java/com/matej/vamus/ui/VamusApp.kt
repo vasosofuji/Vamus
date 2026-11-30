@@ -14,6 +14,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -70,6 +71,7 @@ fun VamusApp(
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.onAppResumed()
+        activity?.let { viewModel.checkForUpdatesIfStale(it) }
     }
 
     LaunchedEffect(toastEvent) {
@@ -137,17 +139,24 @@ fun VamusApp(
                 )
             }
 
+            // Keeps each page's scroll position and UI state while it is off
+            // screen, so Back lands where you left instead of at the top.
+            val routeStates = rememberSaveableStateHolder()
+
             // Main Animated Route Content
             AnimatedContent(
                 targetState = currentRoute,
                 transitionSpec = {
-                    // .animate-fade-up: opacity + a small rise over 0.18s
-                    (fadeIn(animationSpec = tween(180)) + slideInVertically(animationSpec = tween(180)) { it / 80 })
-                        .togetherWith(fadeOut(animationSpec = tween(120)))
+                    // Short fade with a slight settle. The old page leaves
+                    // quickly so two heavy pages overlap for as few frames as possible.
+                    (fadeIn(animationSpec = tween(170, delayMillis = 30)) +
+                        scaleIn(animationSpec = tween(200), initialScale = 0.985f))
+                        .togetherWith(fadeOut(animationSpec = tween(90)))
                 },
                 label = "routeTransition",
                 modifier = Modifier.fillMaxSize()
             ) { route ->
+              routeStates.SaveableStateProvider(route.toString()) {
                 when (route) {
                     VamusRoute.Home -> HomeScreen(
                         userState = userState,
@@ -321,6 +330,8 @@ fun VamusApp(
                         onSetAutoplay = { viewModel.setAutoplayEnabled(it) },
                         onSetCrossfade = { viewModel.setCrossfadeEnabled(it) },
                         onSetCrossfadeDuration = { viewModel.setCrossfadeDuration(it) },
+                        onSetCrossfadeCurve = { viewModel.setCrossfadeCurve(it) },
+                        onSetCrossfadeOnSkip = { viewModel.setCrossfadeOnSkip(it) },
                         onSaveServerUrl = { viewModel.updateServerUrl(it) },
                         onConnectCloudSync = { u, k, c -> viewModel.connectCloudSync(u, k, c) },
                         onImportPairing = { viewModel.importPairingString(it) },
@@ -344,6 +355,7 @@ fun VamusApp(
                         bottomPadding = bottomPadding
                     )
                 }
+              }
             }
 
             // Conjoined Floating Mini-Player + Bottom Nav Dock

@@ -10,6 +10,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import com.matej.vamus.MediaPlaybackService
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -65,6 +70,8 @@ fun SettingsScreen(
     onSetAutoplay: (Boolean) -> Unit,
     onSetCrossfade: (Boolean) -> Unit,
     onSetCrossfadeDuration: (Int) -> Unit,
+    onSetCrossfadeCurve: (CrossfadeCurve) -> Unit,
+    onSetCrossfadeOnSkip: (Boolean) -> Unit,
     onSaveServerUrl: (String) -> Unit,
     onConnectCloudSync: (String, String, String) -> Unit,
     onImportPairing: (String) -> Boolean,
@@ -150,7 +157,31 @@ fun SettingsScreen(
                     valueLabel = "${settings.crossfadeDurationSec}s",
                     value = settings.crossfadeDurationSec.toFloat(),
                     range = 1f..12f,
-                    onChange = { onSetCrossfadeDuration(it.toInt()) }
+                    steps = 10,
+                    onChange = { onSetCrossfadeDuration(Math.round(it)) }
+                )
+                Spacer(Modifier.height(12.dp))
+                DrawerLabel("Fade style")
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CrossfadeCurve.entries.forEach { curve ->
+                        VamusChip(
+                            text = curve.label,
+                            selected = settings.crossfadeCurve == curve,
+                            onClick = { onSetCrossfadeCurve(curve) }
+                        )
+                    }
+                }
+                CrossfadeCurvePreview(settings.crossfadeCurve, settings.crossfadeDurationSec)
+                DrawerHint(settings.crossfadeCurve.description)
+                SwitchRow(
+                    title = "Crossfade when skipping",
+                    subtitle = "Blend quickly (up to 3s) when you tap Next",
+                    checked = settings.crossfadeOnSkip,
+                    onCheckedChange = onSetCrossfadeOnSkip
                 )
             }
         }
@@ -660,6 +691,7 @@ private fun LabeledSlider(
     valueLabel: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    steps: Int = 0,
     onChange: (Float) -> Unit
 ) {
     val colors = LocalVamusColors.current
@@ -672,8 +704,44 @@ private fun LabeledSlider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
             valueRange = range,
+            steps = steps,
             colors = vamusSliderColors()
         )
+    }
+}
+
+/** Draws how the outgoing (dim) and incoming (accent) song volumes overlap. */
+@Composable
+private fun CrossfadeCurvePreview(curve: CrossfadeCurve, durationSec: Int) {
+    val colors = LocalVamusColors.current
+    val outColor = colors.textSecondary
+    val inColor = colors.primary
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.glassBorder.copy(alpha = 0.25f))
+        ) {
+            val stroke = Stroke(width = 2.5.dp.toPx())
+            fun curvePath(gain: (Float) -> Float) = Path().apply {
+                val n = 48
+                for (i in 0..n) {
+                    val p = i / n.toFloat()
+                    val x = p * size.width
+                    val y = size.height - gain(p) * size.height * 0.86f - size.height * 0.07f
+                    if (i == 0) moveTo(x, y) else lineTo(x, y)
+                }
+            }
+            drawPath(curvePath { MediaPlaybackService.fadeOutGain(curve.wire, it) }, outColor, style = stroke)
+            drawPath(curvePath { MediaPlaybackService.fadeInGain(curve.wire, it) }, inColor, style = stroke)
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Current song", fontSize = 12.sp, color = outColor)
+            Text("${durationSec}s", fontSize = 12.sp, color = colors.textSecondary)
+            Text("Next song", fontSize = 12.sp, color = inColor)
+        }
     }
 }
 

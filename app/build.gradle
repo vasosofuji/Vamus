@@ -24,11 +24,13 @@ android {
         applicationId "com.matej.vamus"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        // First release-signed build. versionCode is what the in-app updater
-        // compares, so it must only ever increase — it starts at 100 to leave
-        // the old debug-signed 1..30 range unambiguously behind.
-        versionCode 101
-        versionName "0.1.0"
+        // Only bump versionName (major.minor.patch, each part 0..99).
+        // versionCode is derived from it with the same formula the release
+        // workflow uses to fill update.json, so the two can never disagree.
+        // It must only ever increase; 1.1.0 -> 10100 is above every older
+        // build (the last one was 101).
+        versionName "1.1.0"
+        versionCode versionName.tokenize('.').collect { it as int }.with { it[0] * 10000 + it[1] * 100 + it[2] }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters "arm64-v8a", "x86_64"
@@ -87,8 +89,10 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            // R8 makes Compose noticeably smoother (page switches, scrolling):
+            // unoptimized Compose code is much slower than shipped builds.
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasReleaseKeystore) {
                 signingConfig signingConfigs.release
             } else {

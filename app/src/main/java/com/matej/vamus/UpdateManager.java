@@ -66,7 +66,10 @@ public final class UpdateManager {
             URL u = new URL(apkUrl);
             String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
             if ("github.com".equals(host)) {
-                return u.getPath() != null && u.getPath().startsWith("/vasosofuji/vamus-apk/releases/");
+                // The repo was renamed vamus-apk -> Vamus; GitHub redirects the old path.
+                String path = u.getPath() == null ? "" : u.getPath().toLowerCase(Locale.US);
+                return path.startsWith("/vasosofuji/vamus-apk/releases/")
+                        || path.startsWith("/vasosofuji/vamus/releases/");
             }
             return host.endsWith(".githubusercontent.com");
         } catch (Exception e) {

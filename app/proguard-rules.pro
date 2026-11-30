@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# App classes are reached by name (manifest, Chaquopy, JSON). Keep them whole
+# and let R8 optimize only the libraries.
+-keep class com.matej.vamus.** { *; }
+# Readable crash traces; renaming buys little for a sideloaded APK.
+-dontobfuscate

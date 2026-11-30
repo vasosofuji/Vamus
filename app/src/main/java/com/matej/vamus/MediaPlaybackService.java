@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.C;
@@ -461,18 +462,57 @@ public class MediaPlaybackService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private ExoPlayer player;
-    private ExoPlayer crossfadePlayer;
-    private Player.Listener crossfadeListener;
-    // The in-flight crossfade volume ramp, non-null only while a fade is
-    // actually running. It has to be cancellable: it used to keep going after a
-    // new track was started mid-fade and, on its final step, promoted an
-    // already-released crossfadePlayer (null) to `player`, which silently
-    // killed playback until the user tapped something. It doubles as the signal
-    // that the incoming player is audible — before the ramp starts,
-    // crossfadePlayer exists but is still silent — so the position ticker uses
-    // it to decide which player to report.
+    // During a crossfade `player` is already the INCOMING track (so pause,
+    // seek, errors and auto-advance all act on the new song) and the outgoing
+    // one lives here until its fade-out finishes. The outgoing fade runs on its
+    // own clock from the moment the crossfade starts: it used to wait for the
+    // incoming stream to buffer, so a slow start let the old song play at full
+    // volume to its very end and the fade never happened.
+    private ExoPlayer fadingOutPlayer;
+    private float fadingOutStartGain = 1f;
+    // The in-flight crossfade volume ramp, non-null only while a fade runs.
+    // Cancellable so a newer play() can abandon it.
     private Runnable crossfadeRamp;
     private float currentVolume = 1.0f;
+
+    // Crossfade preferences mirrored from the app settings, so the service can
+    // also crossfade on its own while the UI is gone (app swiped away).
+    public static final int CURVE_EQUAL_POWER = 0;
+    public static final int CURVE_LINEAR = 1;
+    public static final int CURVE_SMOOTH = 2;
+    public static final int CURVE_PUNCHY = 3;
+    private static volatile boolean crossfadeEnabled = false;
+    private static volatile int crossfadeDurationMs = 5000;
+    private static volatile int crossfadeCurve = CURVE_EQUAL_POWER;
+    private String nativeFadeTriggeredUrl = null;
+
+    public static void setCrossfadePrefs(boolean enabled, int durationMs, int curve) {
+        crossfadeEnabled = enabled;
+        crossfadeDurationMs = Math.max(500, durationMs);
+        crossfadeCurve = curve;
+    }
+
+    /** Gain of the outgoing song at fade progress p (0..1). */
+    public static float fadeOutGain(int curve, float p) {
+        p = Math.max(0f, Math.min(1f, p));
+        switch (curve) {
+            case CURVE_LINEAR: return 1f - p;
+            case CURVE_SMOOTH: return 1f - p * p * (3f - 2f * p);
+            case CURVE_PUNCHY: return (1f - p) * (1f - p) * (1f - p);
+            default: return (float) Math.cos(p * Math.PI / 2.0);
+        }
+    }
+
+    /** Gain of the incoming song at fade progress p (0..1). */
+    public static float fadeInGain(int curve, float p) {
+        p = Math.max(0f, Math.min(1f, p));
+        switch (curve) {
+            case CURVE_LINEAR: return p;
+            case CURVE_SMOOTH: return p * p * (3f - 2f * p);
+            case CURVE_PUNCHY: return 1f - (1f - p) * (1f - p) * (1f - p);
+            default: return (float) Math.sin(p * Math.PI / 2.0);
+        }
+    }
 
     private long currentTrackStartMs = 0;
     private boolean startReported = false;
@@ -927,49 +967,32 @@ public class MediaPlaybackService extends Service {
     }
 
     private void startCrossfade(final String url, final int durMs) {
+        final ExoPlayer outgoing = player;
+        long outRemaining = -1L;
+        float outGain = 1f;
         try {
-            // The outgoing player should no longer drive auto-advance.
-            if (player != null) player.removeListener(mainListener);
-
-            releaseCrossfade();
-            acquireLocks();
-            crossfadePlayer = buildPlayer();
-            crossfadePlayer.setVolume(0f);
-            crossfadeListener = new Player.Listener() {
-                boolean ramping = false;
-                @Override
-                public void onPlaybackStateChanged(int state) {
-                    if (state == Player.STATE_READY && !ramping) {
-                        ramping = true;
-                        startReported = true;
-                        currentTrackStartMs = System.currentTimeMillis();
-                        dbg("crossfade PREPARED -> ramping");
-                        rampCrossfade(durMs);
-                    }
-                }
-                @Override
-                public void onPlayerError(PlaybackException error) {
-                    dbg("crossfade error: " + error.getErrorCodeName());
-                    lastErrorWasConnectivity = isConnectivityError(error);
-                    releaseCrossfade();
-                    // cachedPositionMs still holds the outgoing song's
-                    // playhead; the retry must start the new track at 0.
-                    cachedPositionMs = 0;
-                    onTrackFinished(true, false);
-                }
-            };
-            crossfadePlayer.addListener(crossfadeListener);
-            MediaItem mediaItem = new MediaItem.Builder()
-                    .setUri(url)
-                    .build();
-            crossfadePlayer.setMediaItem(mediaItem);
-            crossfadePlayer.setPlayWhenReady(true);
-            crossfadePlayer.prepare();
-            startPositionTicker();
-        } catch (Exception e) {
-            dbg("startCrossfade EXCEPTION: " + e);
-            startPlayback(url, 0L);
+            long d = outgoing.getDuration();
+            if (d != C.TIME_UNSET && d > 0) outRemaining = d - outgoing.getCurrentPosition();
+            if (currentVolume > 0f) outGain = Math.min(1f, outgoing.getVolume() / currentVolume);
+        } catch (Exception ignored) {}
+        // The outgoing song must no longer drive auto-advance or error retries.
+        try { outgoing.removeListener(mainListener); } catch (Exception ignored) {}
+        player = null;
+        // Builds a fresh `player` for the incoming track (and drops any older fade).
+        startPlayback(url, 0L);
+        if (player == null) {
+            // Start failed; startPlayback already scheduled the retry/skip.
+            try { outgoing.release(); } catch (Exception ignored) {}
+            return;
         }
+        player.setVolume(0f);
+        fadingOutPlayer = outgoing;
+        fadingOutStartGain = outGain;
+        // Fit the fade into what is left of the outgoing song.
+        long fadeMs = durMs;
+        if (outRemaining > 0) fadeMs = Math.min(fadeMs, outRemaining);
+        dbg("crossfade start fadeMs=" + fadeMs + " curve=" + crossfadeCurve);
+        rampCrossfade(Math.max(300L, fadeMs));
     }
 
     private void cancelCrossfadeRamp() {
@@ -979,64 +1002,57 @@ public class MediaPlaybackService extends Service {
         }
     }
 
-    private void rampCrossfade(final int durMs) {
+    private void rampCrossfade(final long fadeMs) {
         cancelCrossfadeRamp();
-        // Fit the fade into what is left of the outgoing song. The incoming
-        // stream may take a moment to buffer, and a full-length ramp started
-        // late got cut off mid-fade when the old track hit its end.
-        long fadeMs = durMs;
-        try {
-            if (player != null && player.getDuration() != C.TIME_UNSET) {
-                long remaining = player.getDuration() - player.getCurrentPosition();
-                if (remaining > 0) fadeMs = Math.min(fadeMs, remaining);
-            }
-        } catch (Exception ignored) {}
-        fadeMs = Math.max(300L, fadeMs);
         // ~30 ms steps: fine enough that the volume change is inaudible as steps.
         final int interval = 30;
-        final int steps = (int) Math.max(10L, fadeMs / interval);
-        final float target = currentVolume;
-        final int[] step = {0};
+        final int curve = crossfadeCurve;
         final Runnable ramp = new Runnable() {
+            long last = SystemClock.elapsedRealtime();
+            long outElapsed = 0L;
+            long inElapsed = -1L; // -1 until the incoming stream is ready
+            long inFadeMs = fadeMs;
+
             @Override
             public void run() {
                 // A newer play() superseded this fade — abandon it.
                 if (crossfadeRamp != this) return;
-                step[0]++;
-                float progress = Math.min(1f, (float) step[0] / steps);
-                // Equal-Power Crossfade curve: constant acoustic energy (no volume dip!)
-                float outVol = (float) Math.cos(progress * Math.PI / 2.0);
-                float inVol = (float) Math.sin(progress * Math.PI / 2.0);
+                long now = SystemClock.elapsedRealtime();
+                long dt = now - last;
+                last = now;
+                ExoPlayer in = player;
+                float vol = currentVolume;
+                float inProgress = 1f;
                 try {
-                    if (player != null) player.setVolume(target * outVol);
-                    if (crossfadePlayer != null) crossfadePlayer.setVolume(target * inVol);
+                    // Hold the fade while paused so Resume continues it.
+                    boolean paused = in != null && !in.getPlayWhenReady();
+                    if (!paused) {
+                        ExoPlayer out = fadingOutPlayer;
+                        if (out != null) {
+                            outElapsed += dt;
+                            float p = (float) outElapsed / fadeMs;
+                            if (p >= 1f || out.getPlaybackState() == Player.STATE_ENDED) {
+                                releaseFadingOut();
+                            } else {
+                                out.setVolume(vol * fadingOutStartGain * fadeOutGain(curve, p));
+                            }
+                        }
+                        if (in != null && inElapsed < 0 && in.getPlaybackState() == Player.STATE_READY) {
+                            // Incoming arrived late: finish together with the
+                            // outgoing fade, but never snap in faster than 1 s.
+                            inElapsed = 0L;
+                            inFadeMs = Math.max(Math.min(fadeMs, 1000L), fadeMs - outElapsed);
+                        } else if (inElapsed >= 0) {
+                            inElapsed += dt;
+                        }
+                    }
+                    inProgress = inElapsed < 0 ? 0f : Math.min(1f, (float) inElapsed / inFadeMs);
+                    if (in != null) in.setVolume(vol * fadeInGain(curve, inProgress));
                 } catch (Exception ignored) {}
 
-                if (step[0] >= steps) {
+                if (fadingOutPlayer == null && (in == null || inProgress >= 1f)) {
                     crossfadeRamp = null;
-                    if (crossfadePlayer == null) {
-                        // Nothing left to promote (the fade was torn down under
-                        // us). Never null out a live `player`.
-                        return;
-                    }
-                    // Promote the incoming player to primary.
-                    ExoPlayer old = player;
-                    player = crossfadePlayer;
-                    crossfadePlayer = null;
-                    if (old != null) {
-                        try { old.release(); } catch (Exception ignored) {}
-                    }
-                    if (player != null) {
-                        // Swap the temporary crossfade listener for the main one
-                        // so later completion/errors are handled exactly once.
-                        if (crossfadeListener != null) {
-                            try { player.removeListener(crossfadeListener); } catch (Exception ignored) {}
-                        }
-                        try { player.setVolume(target); } catch (Exception ignored) {}
-                        player.addListener(mainListener);
-                    }
-                    crossfadeListener = null;
-                    startPositionTicker();
+                    try { if (in != null) in.setVolume(currentVolume); } catch (Exception ignored) {}
                 } else {
                     mainHandler.postDelayed(this, interval);
                 }
@@ -1046,6 +1062,34 @@ public class MediaPlaybackService extends Service {
         mainHandler.postDelayed(ramp, interval);
     }
 
+    /**
+     * Crossfade driven by the service itself. The app's controller normally
+     * starts the fade, but once the UI is gone (swiped from recents) nobody
+     * did, and every song ended in a hard cut. Returns true if a fade started.
+     */
+    private boolean maybeStartNativeCrossfade(PlaybackBridge bridge, boolean active, boolean buffering) {
+        if (!crossfadeEnabled || bridge.hasListener() || !active || buffering) return false;
+        if (fadingOutPlayer != null || currentUrl == null || currentUrl.equals(nativeFadeTriggeredUrl)) return false;
+        if (cachedDurationMs <= 12_000L) return false;
+        long remaining = cachedDurationMs - cachedPositionMs;
+        if (remaining < 600L || remaining > crossfadeDurationMs) return false;
+        if ("one".equals(bridge.getPlaybackQueue().getRepeat())) return false;
+        nativeFadeTriggeredUrl = currentUrl;
+        PlaybackQueue.Result r = bridge.consumeNextTrackInfo();
+        if (r.outcome != PlaybackQueue.Outcome.TRACK || r.track == null || r.track.streamUrl.isEmpty()) {
+            // Radio pick or end of queue: let the song end normally.
+            return false;
+        }
+        dbg("native crossfade -> " + r.track.trackId);
+        rememberNativelyPlayed(r.track.trackId);
+        bridge.updateMetadataFromService(r.track);
+        sameTrackRetries = 0;
+        currentUrl = r.track.streamUrl;
+        startCrossfade(r.track.streamUrl, crossfadeDurationMs);
+        bridge.notifyAdvanced(r.track);
+        return true;
+    }
+
     private void startPositionTicker() {
         stopPositionTicker();
         positionTicker = new Runnable() {
@@ -1053,38 +1097,31 @@ public class MediaPlaybackService extends Service {
             public void run() {
                 boolean keepTicking = false;
                 try {
-                    if (crossfadePlayer != null && crossfadeRamp == null) {
+                    ExoPlayer source = player;
+                    if (source != null) {
+                        int state = source.getPlaybackState();
+                        boolean active = source.getPlayWhenReady()
+                                && state != Player.STATE_ENDED
+                                && state != Player.STATE_IDLE;
+                        boolean buffering = state == Player.STATE_BUFFERING;
+                        cachedIsPlaying = active;
+                        long pos = source.getCurrentPosition();
+                        long dur = source.getDuration();
+                        cachedPositionMs = pos < 0 ? 0 : pos;
+                        long validDur = (dur == C.TIME_UNSET || dur < 0) ? 0 : dur;
                         PlaybackBridge bridge = PlaybackBridge.getInstance();
-                        if (bridge != null) {
-                            bridge.notifyTick(0L, 0L, true, true);
-                        }
-                        keepTicking = true;
-                    } else {
-                        ExoPlayer source = (crossfadeRamp != null && crossfadePlayer != null)
-                                ? crossfadePlayer : player;
-                        if (source != null) {
-                            int state = source.getPlaybackState();
-                            boolean active = source.getPlayWhenReady()
-                                    && state != Player.STATE_ENDED
-                                    && state != Player.STATE_IDLE;
-                            boolean buffering = state == Player.STATE_BUFFERING;
-                            cachedIsPlaying = active;
-                            long pos = source.getCurrentPosition();
-                            long dur = source.getDuration();
-                            cachedPositionMs = pos < 0 ? 0 : pos;
-                            long validDur = (dur == C.TIME_UNSET || dur < 0) ? 0 : dur;
-                            PlaybackBridge bridge = PlaybackBridge.getInstance();
-                            if (validDur > 0 && validDur != cachedDurationMs) {
-                                cachedDurationMs = validDur;
-                                if (bridge != null) {
-                                    bridge.updateNativeDuration(validDur);
-                                }
-                            }
+                        if (validDur > 0 && validDur != cachedDurationMs) {
+                            cachedDurationMs = validDur;
                             if (bridge != null) {
-                                bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, buffering);
+                                bridge.updateNativeDuration(validDur);
                             }
-                            keepTicking = active || crossfadeRamp != null;
                         }
+                        if (bridge != null) {
+                            bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, buffering);
+                            // startCrossfade() restarts the ticker itself.
+                            if (maybeStartNativeCrossfade(bridge, active, buffering)) return;
+                        }
+                        keepTicking = active || crossfadeRamp != null;
                     }
                 } catch (Exception ignored) {}
                 if (keepTicking) {
@@ -1504,7 +1541,7 @@ public class MediaPlaybackService extends Service {
                     cachedPositionMs = Math.max(0, player.getCurrentPosition());
                     player.setPlayWhenReady(false);
                 }
-                if (crossfadePlayer != null) crossfadePlayer.setPlayWhenReady(false);
+                if (fadingOutPlayer != null) fadingOutPlayer.setPlayWhenReady(false);
                 cachedIsPlaying = false;
                 stopPositionTicker();
                 releaseLocks();
@@ -1527,7 +1564,7 @@ public class MediaPlaybackService extends Service {
                     player.setPlayWhenReady(true);
                     cachedIsPlaying = true;
                 }
-                if (crossfadePlayer != null) crossfadePlayer.setPlayWhenReady(true);
+                if (fadingOutPlayer != null) fadingOutPlayer.setPlayWhenReady(true);
                 startPositionTicker();
             }
         });
@@ -1584,14 +1621,18 @@ public class MediaPlaybackService extends Service {
     }
 
     // ----------------------------------------------------------- cleanup
+    private void releaseFadingOut() {
+        if (fadingOutPlayer != null) {
+            try {
+                fadingOutPlayer.release();
+            } catch (Exception ignored) {}
+            fadingOutPlayer = null;
+        }
+    }
+
     private void releaseCrossfade() {
         cancelCrossfadeRamp();
-        if (crossfadePlayer != null) {
-            try {
-                crossfadePlayer.release();
-            } catch (Exception ignored) {}
-            crossfadePlayer = null;
-        }
+        releaseFadingOut();
     }
 
     private void releasePlayers() {

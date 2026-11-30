@@ -286,9 +286,10 @@ class VamusApiClient(
             add("id=${encode(seed.id)}")
             if (seed.title.isNotBlank()) add("title=${encode(seed.title)}")
             if (seed.artist.isNotBlank() && seed.artist != "Unknown Artist") add("artist=${encode(seed.artist)}")
-            val exIds = excludeIds.take(60).joinToString(",")
+            val exIds = excludeIds.toList().takeLast(60).joinToString(",")
             if (exIds.isNotEmpty()) add("excludeIds=${encode(exIds)}")
-            val exTitles = excludeTitles.take(30).joinToString(",")
+            // The server splits titles on "|": titles themselves contain commas.
+            val exTitles = excludeTitles.toList().takeLast(30).joinToString("|")
             if (exTitles.isNotEmpty()) add("excludeTitles=${encode(exTitles)}")
         }.joinToString("&")
         val text = getText("/api/radio?$qs", retries = 0) ?: return emptyList()

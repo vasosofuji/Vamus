@@ -224,4 +224,27 @@ class VamusCoreTest {
             .put(org.json.JSONObject().put("id", "p").put("name", "B"))
         assertEquals(1, Playlist.listFromJson(pls).size)
     }
+
+    @Test
+    fun crossfadeCurvesStartAndEndAtTheRightVolumes() {
+        for (curve in CrossfadeCurve.entries) {
+            val c = curve.wire
+            assertEquals(curve.name, 1f, MediaPlaybackService.fadeOutGain(c, 0f), 0.001f)
+            assertEquals(curve.name, 0f, MediaPlaybackService.fadeOutGain(c, 1f), 0.001f)
+            assertEquals(curve.name, 0f, MediaPlaybackService.fadeInGain(c, 0f), 0.001f)
+            assertEquals(curve.name, 1f, MediaPlaybackService.fadeInGain(c, 1f), 0.001f)
+            var lastOut = 2f
+            var lastIn = -1f
+            for (i in 0..20) {
+                val p = i / 20f
+                val out = MediaPlaybackService.fadeOutGain(c, p)
+                val inn = MediaPlaybackService.fadeInGain(c, p)
+                assertTrue("${curve.name} fade-out must only go down", out <= lastOut)
+                assertTrue("${curve.name} fade-in must only go up", inn >= lastIn)
+                lastOut = out
+                lastIn = inn
+            }
+        }
+        assertEquals(CrossfadeCurve.EQUAL_POWER, CrossfadeCurve.fromWire(99))
+    }
 }

@@ -109,6 +109,11 @@ public final class PlaybackBridge {
         return currentArtist;
     }
 
+    /** True while the app's UI controller is attached (it drives crossfades itself). */
+    public boolean hasListener() {
+        return listener != null;
+    }
+
     public void setListener(Listener listener) {
         this.listener = listener;
     }

@@ -89,6 +89,8 @@ class UserStore(
             autoplayEnabled = prefs.getBoolean(KEY_AUTOPLAY, true),
             crossfadeEnabled = prefs.getBoolean(KEY_CROSSFADE_ENABLED, false),
             crossfadeDurationSec = prefs.getInt(KEY_CROSSFADE_DURATION, 5).coerceIn(1, 12),
+            crossfadeCurve = CrossfadeCurve.fromWire(prefs.getInt(KEY_CROSSFADE_CURVE, 0)),
+            crossfadeOnSkip = prefs.getBoolean(KEY_CROSSFADE_ON_SKIP, false),
             devModeEnabled = prefs.getBoolean(KEY_DEV_MODE, false)
         )
 
@@ -124,6 +126,8 @@ class UserStore(
             .putBoolean(KEY_AUTOPLAY, s.settings.autoplayEnabled)
             .putBoolean(KEY_CROSSFADE_ENABLED, s.settings.crossfadeEnabled)
             .putInt(KEY_CROSSFADE_DURATION, s.settings.crossfadeDurationSec)
+            .putInt(KEY_CROSSFADE_CURVE, s.settings.crossfadeCurve.wire)
+            .putBoolean(KEY_CROSSFADE_ON_SKIP, s.settings.crossfadeOnSkip)
             .putBoolean(KEY_DEV_MODE, s.settings.devModeEnabled)
             .apply()
     }
@@ -168,6 +172,8 @@ class UserStore(
         put("autoplayEnabled", s.settings.autoplayEnabled)
         put("crossfadeEnabled", s.settings.crossfadeEnabled)
         put("crossfadeDuration", s.settings.crossfadeDurationSec)
+        put("crossfadeCurve", s.settings.crossfadeCurve.wire)
+        put("crossfadeOnSkip", s.settings.crossfadeOnSkip)
     }
 
     private suspend fun materializeLegacyDataUri(raw: String, prefix: String): String {
@@ -454,7 +460,9 @@ class UserStore(
                     autoplayEnabled = obj.optBoolean("autoplayEnabled", s.settings.autoplayEnabled),
                     crossfadeEnabled = obj.optBoolean("crossfadeEnabled", s.settings.crossfadeEnabled),
                     crossfadeDurationSec = obj.optInt("crossfadeDuration", s.settings.crossfadeDurationSec)
-                        .coerceIn(1, 12)
+                        .coerceIn(1, 12),
+                    crossfadeCurve = CrossfadeCurve.fromWire(obj.optInt("crossfadeCurve", s.settings.crossfadeCurve.wire)),
+                    crossfadeOnSkip = obj.optBoolean("crossfadeOnSkip", s.settings.crossfadeOnSkip)
                 )
             )
         }
@@ -500,6 +508,8 @@ class UserStore(
         private const val KEY_AUTOPLAY = "autoplay_enabled"
         private const val KEY_CROSSFADE_ENABLED = "crossfade_enabled"
         private const val KEY_CROSSFADE_DURATION = "crossfade_duration_sec"
+        private const val KEY_CROSSFADE_CURVE = "crossfade_curve"
+        private const val KEY_CROSSFADE_ON_SKIP = "crossfade_on_skip"
         private const val KEY_DEV_MODE = "dev_mode_enabled"
     }
 }

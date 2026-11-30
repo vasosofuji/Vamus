@@ -2324,13 +2324,32 @@ def api_recommendations():
 # ---------------------------------------------------------------------------
 
 
+def _length_to_seconds(length):
+    """'3:35' or '1:02:03' -> seconds; 0 when missing or malformed."""
+    try:
+        secs = 0
+        for part in str(length or '').split(':'):
+            secs = secs * 60 + int(part)
+        return secs
+    except ValueError:
+        return 0
+
+
+assert _length_to_seconds('3:35') == 215 and _length_to_seconds('1:02:03') == 3723
+assert _length_to_seconds('') == 0 and _length_to_seconds(None) == 0
+
+
 @app.route('/api/radio')
 @rate_limited('metadata')
-@cached_json(RADIO_CACHE, lambda: 'radio::%s::%s' % (
+# The exclusions are part of the key: without them a cached station kept
+# re-serving songs the client had just asked to skip (recently played).
+@cached_json(RADIO_CACHE, lambda: 'radio::%s::%s::%s::%s' % (
     (request.args.get('id') or request.args.get('videoId') or '').strip(),
-    request.args.get('title', '').strip().casefold()))
+    request.args.get('title', '').strip().casefold(),
+    request.args.get('excludeIds', '').strip(),
+    request.args.get('excludeTitles', '').strip().casefold()))
 def api_radio():
-    """Return ~10 genre/style-similar tracks for continuous autoplay.
+    """Return up to 25 genre/style-similar tracks for continuous autoplay.
 
     Uses ytmusicapi's get_watch_playlist (YT Music's own radio algorithm)
     which returns tracks matching the exact theme and genre of the seed track.
@@ -2382,12 +2401,21 @@ def api_radio():
     # --- Primary: ytmusicapi watch playlist (true YT Music Radio algorithm) ---
     try:
         yt = get_ytmusic()
-        watch = yt.get_watch_playlist(videoId=video_id, limit=25)
+        # radio=True is YT Music's "Start radio" station for the song (RDAMVM).
+        watch = yt.get_watch_playlist(videoId=video_id, limit=50, radio=True)
         tracks_raw = watch.get('tracks', [])
 
         for t in tracks_raw:
             vid = t.get('videoId')
             if not vid or vid in seen_ids:
+                continue
+            # User uploads (lyric videos, covers, edits) and podcast episodes
+            # are what made autoplay feel random; keep official releases.
+            if t.get('videoType') in ('MUSIC_VIDEO_TYPE_UGC', 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE'):
+                continue
+            dur_s = t.get('duration_seconds') or _length_to_seconds(t.get('length'))
+            # Skips intros/skits and hour-long mixes; long album cuts stay.
+            if dur_s and (dur_s < 60 or dur_s > 900):
                 continue
 
             t_title = t.get('title', '') or ''
@@ -2422,15 +2450,15 @@ def api_radio():
                 'url': f'https://music.youtube.com/watch?v={vid}',
                 'thumbnail': thumb,
                 'durationRaw': t.get('length', '') or '',
-                'durationInSec': t.get('duration_seconds') or 0,
+                'durationInSec': dur_s or 0,
                 'artistId': t_artist_id,
                 'channel': {'name': t_artist},
             })
-            if len(results) >= 12:
+            if len(results) >= 25:
                 break
 
         if len(results) >= 5:
-            return jsonify(results[:10])
+            return jsonify(results[:25])
     except Exception as e:
         print("ytmusicapi radio failed, falling back to thematic search:", e)
 

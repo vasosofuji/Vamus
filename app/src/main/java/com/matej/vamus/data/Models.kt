@@ -347,8 +347,22 @@ data class AppSettings(
     val autoplayEnabled: Boolean = true,
     val crossfadeEnabled: Boolean = false,
     val crossfadeDurationSec: Int = 5,
+    val crossfadeCurve: CrossfadeCurve = CrossfadeCurve.EQUAL_POWER,
+    val crossfadeOnSkip: Boolean = false,
     val devModeEnabled: Boolean = false
 )
+
+/** Volume shape of a crossfade. [wire] matches MediaPlaybackService.CURVE_*. */
+enum class CrossfadeCurve(val wire: Int, val label: String, val description: String) {
+    EQUAL_POWER(0, "Smooth", "Constant loudness, no dip in the middle"),
+    LINEAR(1, "Linear", "Even, straight-line blend"),
+    SMOOTH(2, "Gentle", "Slow start and finish, softer middle"),
+    PUNCHY(3, "Quick", "Old song drops fast, new song comes in early");
+
+    companion object {
+        fun fromWire(v: Int): CrossfadeCurve = entries.firstOrNull { it.wire == v } ?: EQUAL_POWER
+    }
+}
 
 @Immutable
 data class CacheEntryStat(
