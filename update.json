@@ -1,8 +1,8 @@
 {
-  "versionCode": 100,
-  "versionName": "1.0.0",
-  "apkUrl": "https://github.com/vasosofuji/vamus-apk/releases/download/v1.0.0/vamus-1.0.0.apk",
-  "sizeBytes": 47447654,
+  "versionCode": 10101,
+  "versionName": "1.1.1",
+  "apkUrl": "https://github.com/vasosofuji/vamus-apk/releases/download/v1.1.1/vamus-1.1.1.apk",
+  "sizeBytes": 45132333,
   "mandatory": false,
-  "releaseNotes": "Vamus 1.0 — the first official release.\n\n• Search no longer stutters as you type: one request per pause, results always match what you typed\n• Songs start faster and never play the low-quality video stream by mistake\n• Playback is cached to disk, so replays and scrubbing are instant\n• Share any song as a YouTube Music link\n• New Storage & Cache screen, with automatic cleanup\n• In-app updates: no more hunting down APK files"
+  "releaseNotes": "• Crossfade now really blends both songs, including on skip\n• Autoplay stays close to the song you picked, even with the app closed\n• Songs start faster, and playback recovers by itself when the network returns\n• Downloads take seconds instead of minutes\n• Offline songs now survive app updates\n• Better Home recommendations and sharp album covers\n• Streaming tools update themselves daily, so YouTube changes break less"
 }
