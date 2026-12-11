@@ -43,6 +43,7 @@ fun HomeScreen(
     downloadingIds: Set<String>,
     onNavigate: (VamusRoute) -> Unit,
     onPlayTrack: (Track, List<Track>) -> Unit,
+    onPlaySingle: (Track, List<Track>) -> Unit,
     onTrackLongPress: (Track) -> Unit,
     onToggleLike: (Track) -> Unit,
     onSwipeToQueue: (Track) -> Unit,
@@ -140,7 +141,7 @@ fun HomeScreen(
                     items(recent, key = { "rec_${it.id}" }) { track ->
                         TrackSquareCard(
                             track = track,
-                            onClick = { onPlayTrack(track, recent) },
+                            onClick = { onPlaySingle(track, recent) },
                             onLongPress = { onTrackLongPress(track) }
                         )
                     }

@@ -404,12 +404,17 @@ class VamusViewModel(application: Application) : AndroidViewModel(application) {
         homeRecsJob = viewModelScope.launch {
             _homeState.update { it.copy(isLoadingRecs = true) }
             val user = userStore.state.value
-            val seedTracks = (user.recentlyPlayed.take(6) + user.likedSongs.take(6)).distinctBy { it.id }
+            // Likes get a seat too: seeding from recent plays alone let one odd
+            // autoplay pick steer the whole feed.
+            val seedTracks = (user.recentlyPlayed.take(3) + user.likedSongs.shuffled().take(2) +
+                user.recentlyPlayed.drop(3).take(6)).distinctBy { it.id }
             val seedIds = seedTracks.map { it.id }.take(5)
             val artistNames = seedTracks.map { it.artist }.filter { it.isNotBlank() && it != "Unknown Artist" }
                 .distinct().take(5)
+            val known = (user.recentlyPlayed + user.likedSongs).mapTo(HashSet()) { it.id }
             val recs = api.getHomeRecommendations(seedIds = seedIds, artistNames = artistNames, refresh = refresh)
-                .filterNot { it.isLikelyAiMusic() }
+                .filterNot { it.isLikelyAiMusic() || it.id in known }
+                .take(20)
             _homeState.update { it.copy(recommended = recs, isLoadingRecs = false) }
         }
     }
@@ -417,6 +422,9 @@ class VamusViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Search ----
 
     fun updateSearchQuery(newQuery: String) {
+        // The keyboard re-sends the same text as it closes after Enter, which
+        // reopened the suggestions on top of the results.
+        if (newQuery == _searchState.value.query) return
         if (newQuery.isBlank()) {
             suggestionJob?.cancel()
             searchJob?.cancel()
@@ -475,6 +483,8 @@ class VamusViewModel(application: Application) : AndroidViewModel(application) {
             if (tab == SearchTab.SONGS) {
                 val results = api.searchTracks(q)
                 _searchState.update { it.copy(tracks = results, isLoading = false) }
+                // The top hits are what gets tapped; resolved now, they start at once.
+                api.prefetchTracks(results.take(2).map { it.id })
             } else {
                 val results = api.searchArtists(q)
                 _searchState.update { it.copy(artists = results, isLoading = false) }
@@ -631,6 +641,7 @@ class VamusViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCrossfadeOnSkip(enabled: Boolean) {
         userStore.updateSettings { it.copy(crossfadeOnSkip = enabled) }
+        audio.syncSettingsToBridge()
     }
 
     fun setDevModeEnabled(enabled: Boolean) {

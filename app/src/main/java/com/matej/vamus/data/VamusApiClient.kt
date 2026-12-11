@@ -34,7 +34,9 @@ class VamusApiClient(
         .build()
 
     private val downloadClient: OkHttpClient = client.newBuilder()
-        .readTimeout(120, TimeUnit.SECONDS)
+        // The local server answers once the whole file is saved, and gives up
+        // by itself when the connection stalls.
+        .readTimeout(15, TimeUnit.MINUTES)
         .build()
 
     private val searchTrackCache = LruCache<String, List<Track>>(30)

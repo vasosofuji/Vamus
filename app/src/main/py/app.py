@@ -15,6 +15,9 @@ import urllib.parse
 from flask import Flask, jsonify, request, redirect, send_from_directory
 from werkzeug.security import safe_join
 import requests as http_requests
+from urllib3.util.retry import Retry
+
+import ytdlp_update
 
 # Load .env file manually
 try:
@@ -60,6 +63,7 @@ app = Flask(__name__, static_folder=STATIC_DIR)
 # /api/debug/log). Lets us see what actually happens on-device without adb.
 # ---------------------------------------------------------------------------
 import collections
+import queue as _queue
 import time as _time
 import threading as _threading
 
@@ -355,13 +359,28 @@ _ytmusic_singleton = None
 _ytmusic_lock = _threading.Lock()
 
 
+def _ytmusic_session():
+    """Session that survives its idle connection having been closed.
+
+    YouTube drops a connection that has been idle for a few minutes, and so does
+    the phone when it changes network. The next search then died at once and went
+    to the slow Piped fallback. Every call made here only reads, so repeating a
+    POST is safe.
+    """
+    session = http_requests.Session()
+    session.mount('https://', http_requests.adapters.HTTPAdapter(max_retries=Retry(
+        total=1, allowed_methods=None, respect_retry_after_header=False)))
+    session.request = functools.partial(session.request, timeout=12)
+    return session
+
+
 def get_ytmusic():
     global _ytmusic_singleton
     if _ytmusic_singleton is None:
         with _ytmusic_lock:
             if _ytmusic_singleton is None:
                 from ytmusicapi import YTMusic
-                _ytmusic_singleton = YTMusic()
+                _ytmusic_singleton = YTMusic(requests_session=_ytmusic_session())
     return _ytmusic_singleton
 
 
@@ -640,7 +659,8 @@ def api_search():
         dlog('search failed q=%r type=%s: %s' % (q[:40], search_type, str(e)[:120]))
         return jsonify({'error': str(e)}), 502
 
-    SEARCH_CACHE.set(cache_key, results)
+    if results:  # an empty answer is usually a dropped connection
+        SEARCH_CACHE.set(cache_key, results)
     resp = jsonify(results)
     resp.headers['X-Vamus-Cache'] = 'miss'
     return resp
@@ -995,7 +1015,8 @@ def set_cached_stream_url(video_id, stream_url, source, fmt, ttl=None):
 
 INNERTUBE_URL = 'https://www.youtube.com/youtubei/v1/player'
 
-# Innertube clients tried in order, fastest/most reliable first. Each entry is
+# Innertube clients tried in order, fastest/most reliable first (the web and TV
+# clients are gone: they answer UNPLAYABLE / ERROR for every song now). Each entry is
 # (label, client context, extra HTTP headers). The IOS client returns direct,
 # unthrottled googlevideo audio URLs that honour HTTP Range requests, which is
 # what makes instant seeking work. ANDROID_VR is kept as a secondary because it
@@ -1033,34 +1054,6 @@ INNERTUBE_CLIENTS = [
         },
         {
             'User-Agent': 'Mozilla/5.0 (Linux; Android 10; Quest 2) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/15.0.0.0.22.280300652 SamsungBrowser/4.0 Chrome/89.0.4389.116 VR Safari/537.36',
-            'Content-Type': 'application/json',
-        },
-    ),
-    (
-        'web_remix',
-        {
-            'clientName': 'WEB_REMIX',
-            'clientVersion': '1.20250101.01.00',
-            'hl': 'en',
-            'gl': 'US',
-        },
-        {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-            'Referer': 'https://music.youtube.com/',
-            'Content-Type': 'application/json',
-        },
-    ),
-    (
-        'tv_embedded',
-        {
-            'clientName': 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-            'clientVersion': '2.0',
-            'hl': 'en',
-            'gl': 'US',
-        },
-        {
-            'User-Agent': 'Mozilla/5.0 (PlayStation 4 3.11) AppleWebKit/537.78 (KHTML, like Gecko) WebKit/0.0.0',
-            'Referer': 'https://www.youtube.com/embed/',
             'Content-Type': 'application/json',
         },
     ),
@@ -1154,8 +1147,40 @@ def resolve_innertube_stream(video_id):
     return None, None, None
 
 
+YTDLP_UPDATE_DIR = os.path.join(DATA_DIR, 'ytdlp')
+_ytdlp_module = None
 _ytdlp_singleton = None
-_ytdlp_lock = _threading.Lock()
+_ytdlp_lock = _threading.RLock()
+
+
+def load_ytdlp():
+    """The yt_dlp module: a downloaded release if it is newer than the APK's."""
+    global _ytdlp_module
+    with _ytdlp_lock:
+        if _ytdlp_module is None:
+            _ytdlp_module = ytdlp_update.load(YTDLP_UPDATE_DIR, dlog)
+        return _ytdlp_module
+
+
+def _ytdlp_stream_opts(**extra):
+    return dict({
+        # Audio-only formats first, and only fall back to a muxed stream if
+        # nothing else exists. `18` is 360p video with 96kbps AAC welded to it;
+        # listing it before `bestaudio` meant a lot of tracks played at the
+        # worst available quality while also downloading a video track nobody
+        # sees.
+        'format': ('bestaudio[vcodec=none][acodec!=none]/140/251/250/249'
+                   '/bestaudio/18/best'),
+        'logger': YtDlpLogger(),
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'skip_download': True,
+        'socket_timeout': 6,
+        # No player_client by default: yt-dlp's own default set tracks
+        # YouTube's client gating release by release. Pinning `android` now
+        # only yields format 18, while the defaults return opus 251.
+    }, **extra)
 
 
 def get_ytdlp_instance():
@@ -1163,31 +1188,19 @@ def get_ytdlp_instance():
     with _ytdlp_lock:
         if _ytdlp_singleton is None:
             try:
-                import yt_dlp
-                ydl_opts = {
-                    # Audio-only formats first, and only fall back to a muxed
-                    # stream if nothing else exists. `18` is 360p video with
-                    # 96kbps AAC welded to it; listing it before `bestaudio`
-                    # meant a lot of tracks played at the worst available
-                    # quality while also downloading a video track nobody sees.
-                    'format': ('bestaudio[vcodec=none][acodec!=none]/140/251/250/249'
-                               '/bestaudio/18/best'),
-                    'logger': YtDlpLogger(),
-                    'quiet': True,
-                    'no_warnings': True,
-                    'no_playlist': True,
-                    'skip_download': True,
-                    'nocheckcertificate': True,
-                    'socket_timeout': 6,
-                    # No player_client override: yt-dlp's own default set tracks
-                    # YouTube's client gating release by release. Pinning
-                    # `android` now only yields format 18 (360p video with
-                    # 96 kbps AAC), while the defaults return opus 251.
-                }
-                _ytdlp_singleton = yt_dlp.YoutubeDL(ydl_opts)
+                _ytdlp_singleton = load_ytdlp().YoutubeDL(_ytdlp_stream_opts())
             except Exception as e:
                 dlog('get_ytdlp_instance error: %s' % str(e)[:120])
         return _ytdlp_singleton
+
+
+def _prepare_ytdlp():
+    """Warm yt-dlp up for the first song, then look for a newer release."""
+    try:
+        get_ytdlp_instance()
+        ytdlp_update.update(YTDLP_UPDATE_DIR, load_ytdlp().version.__version__, dlog)
+    except Exception as e:
+        dlog('yt-dlp update check failed: %s' % str(e)[:120])
 
 
 STREAM_FLIGHT = SingleFlight()
@@ -1217,166 +1230,91 @@ def resolve_stream_url(video_id, force_refresh=False):
         return None, None, None, False
 
 
+def _first_result(tasks, timeout):
+    """Run the tasks at the same time; the first truthy result wins."""
+    done = _queue.Queue()
+
+    def run(task):
+        result = None
+        try:
+            result = task()
+        except Exception as e:
+            dlog('  resolver error: %s' % str(e)[:120])
+        done.put(result)
+
+    for task in tasks:
+        _threading.Thread(target=run, args=(task,), daemon=True).start()
+    deadline = _time.time() + timeout
+    for _ in tasks:
+        try:
+            result = done.get(timeout=max(0.0, deadline - _time.time()))
+        except _queue.Empty:
+            return None
+        if result:
+            return result
+    return None
+
+
+def _resolve_with_ytdlp(video_id, ydl, label):
+    """(url, source, fmt) from this YoutubeDL, or None if it has nothing playable."""
+    if not ydl:
+        return None
+    t = _time.time()
+    try:
+        info = ydl.extract_info(
+            f'https://www.youtube.com/watch?v={video_id}', download=False)
+        url = info.get('url')
+        if not url:
+            return None
+        with http_requests.get(
+            url,
+            headers={
+                'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
+                'Range': _probe_range(info.get('filesize')),
+            },
+            stream=True,
+            timeout=3.0
+        ) as chk:
+            if chk.status_code not in (200, 206):
+                dlog('  %s stream check failed HTTP %s' % (label, chk.status_code))
+                return None
+        # Surface the muxed fallback in diagnostics so a quality regression is
+        # visible rather than silent.
+        if info.get('vcodec') not in (None, 'none'):
+            dlog('  NOTE: muxed format %s (carries video)' % info.get('format_id'))
+        fmt = '%s/%s/%s' % (info.get('format_id'), info.get('ext'), info.get('acodec'))
+        dlog('  %s OK fmt=%s %.2fs' % (label, fmt, _time.time() - t))
+        return url, label, fmt
+    except Exception as e:
+        dlog('  %s FAIL %.2fs: %s' % (label, _time.time() - t, str(e)[:120]))
+        return None
+
+
 def _resolve_stream_url_uncached(video_id, force_refresh=False):
     dlog('STREAM resolve req id=%s (force_refresh=%s)' % (video_id, force_refresh))
     stream_url = source = chosen_fmt = None
 
-    # Tiers 1 and 2 are overlapped rather than run one after the other.
-    #
-    # Innertube is preferred: ~0.5-1.5s, and it returns a genuine audio-only
-    # adaptive stream (opus ~160kbps or m4a 128kbps). yt-dlp's android client
-    # now commonly has nothing but format 18 available - 360p video with
-    # 96kbps AAC welded on - so it is both slower and worse, and it pulls a
-    # video track down the user's data connection for audio they never see.
-    #
-    # But Innertube fails outright on a meaningful share of tracks (every
-    # client answering LOGIN_REQUIRED / UNPLAYABLE, or handing back a URL that
-    # 403s), and discovering that takes ~4s of its own. Running the two
-    # strictly in sequence therefore cost 7-9s on exactly the tracks that were
-    # already the worst experience. yt-dlp now starts in the background after a
-    # short head start, so:
-    #   * Innertube answers quickly  -> yt-dlp never starts. No wasted battery.
-    #   * Innertube is slow or fails -> yt-dlp has been running the whole time
-    #                                   and its answer is ready immediately.
-    ytdlp_holder = {}
-    ytdlp_thread = None
-    ytdlp_started = _threading.Event()
-
-    def _ytdlp_resolve():
-        try:
-            t = _time.time()
-            ydl = get_ytdlp_instance()
-            if not ydl:
-                return
-            info = ydl.extract_info(
-                f'https://www.youtube.com/watch?v={video_id}', download=False)
-            url = info.get('url')
-            if not url:
-                return
-            with http_requests.get(
-                url,
-                headers={
-                    'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
-                    'Range': _probe_range(info.get('filesize')),
-                },
-                stream=True,
-                timeout=3.0
-            ) as chk:
-                if chk.status_code not in (200, 206):
-                    dlog('  yt-dlp android stream check failed HTTP %s' % chk.status_code)
-                    return
-            # Surface the muxed fallback in diagnostics so a quality
-            # regression is visible rather than silent.
-            if info.get('vcodec') not in (None, 'none'):
-                dlog('  NOTE: muxed format %s (carries video)' % info.get('format_id'))
-            ytdlp_holder['url'] = url
-            ytdlp_holder['fmt'] = '%s/%s/%s' % (
-                info.get('format_id'), info.get('ext'), info.get('acodec'))
-            dlog('  yt-dlp android OK fmt=%s %.2fs' % (
-                ytdlp_holder['fmt'], _time.time() - t))
-        except Exception as e:
-            dlog('  yt-dlp primary error: %s' % str(e)[:120])
-
-    def _start_ytdlp_after_head_start():
-        # Head start length: long enough that a healthy Innertube resolution
-        # finishes first, short enough that a failing one doesn't add latency.
-        # Innertube's clients are increasingly gated (LOGIN_REQUIRED, PO-token
-        # 403s), so yt-dlp is now the usual winner and starts almost at once.
-        if not ytdlp_started.wait(timeout=0.5):
-            ytdlp_started.set()
-            _ytdlp_resolve()
-
-    ytdlp_thread = _threading.Thread(target=_start_ytdlp_after_head_start, daemon=True)
-    ytdlp_thread.start()
-
-    try:
-        t0 = _time.time()
-        stream_url, source, chosen_fmt = resolve_innertube_stream(video_id)
-        if stream_url:
-            dlog('  innertube OK via %s fmt=%s (%.2fs)' % (
-                source, chosen_fmt, _time.time() - t0))
-            # Innertube won: stop yt-dlp from starting at all.
-            ytdlp_started.set()
-    except Exception as e:
-        dlog('  innertube error: %s' % str(e)[:120])
-
-    if not stream_url:
-        # Innertube failed. Make sure yt-dlp runs (it usually already is) and
-        # collect its answer.
-        if not ytdlp_started.is_set():
-            ytdlp_started.set()
-            _ytdlp_resolve()
-        else:
-            ytdlp_thread.join(timeout=20)
-        if ytdlp_holder.get('url'):
-            stream_url = ytdlp_holder['url']
-            source = 'yt-dlp:android'
-            chosen_fmt = ytdlp_holder.get('fmt')
+    # Tiers 1 and 2 race. Innertube is quicker when it works, but YouTube now
+    # refuses it for most songs, and yt-dlp used to wait for that refusal:
+    # every song start paid for both, one after the other.
+    winner = _first_result([
+        lambda: (lambda r: r if r[0] else None)(resolve_innertube_stream(video_id)),
+        lambda: _resolve_with_ytdlp(video_id, get_ytdlp_instance(), 'yt-dlp'),
+    ], timeout=20)
 
     # Tier 3: Fallback yt-dlp client sets
-    if not stream_url:
-        ytdlp_client_sets = [
-            ['android', 'android_creator'],
-            ['tv_embedded'],
-            ['web'],
-        ]
-
-        try:
-            import yt_dlp
-            for client_set in ytdlp_client_sets:
-                t0 = _time.time()
-                try:
-                    ydl_opts = {
-                        # Audio-only formats first, and only fall back to a muxed
-                    # stream if nothing else exists. `18` is 360p video with
-                    # 96kbps AAC welded to it; listing it before `bestaudio`
-                    # meant a lot of tracks played at the worst available
-                    # quality while also downloading a video track nobody sees.
-                    'format': ('bestaudio[vcodec=none][acodec!=none]/140/251/250/249'
-                               '/bestaudio/18/best'),
-                        'logger': YtDlpLogger(),
-                        'quiet': True,
-                        'no_warnings': True,
-                        'no_playlist': True,
-                        'skip_download': True,
-                        'nocheckcertificate': True,
-                        'socket_timeout': 6,
-                        'extractor_args': {
-                            'youtube': {'player_client': client_set}
-                        },
-                    }
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl_fb:
-                        info = ydl_fb.extract_info(
-                            f'https://www.youtube.com/watch?v={video_id}',
-                            download=False,
-                        )
-                        url = info.get('url')
-                        if url:
-                            with http_requests.get(
-                                url,
-                                headers={
-                                    'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
-                                    'Range': _probe_range(info.get('filesize')),
-                                },
-                                stream=True,
-                                timeout=3.0
-                            ) as chk:
-                                status_ok = chk.status_code in (200, 206)
-                            if status_ok:
-                                chosen_fmt = '%s/%s/%s' % (
-                                    info.get('format_id'), info.get('ext'),
-                                    info.get('acodec'))
-                                source = 'yt-dlp:%s' % client_set[0]
-                                dlog('  yt-dlp %s OK fmt=%s %.2fs' % (
-                                    client_set[0], chosen_fmt, _time.time() - t0))
-                                stream_url = url
-                                break
-                except Exception as e:
-                    dlog('  yt-dlp %s FAIL %.2fs: %s' % (
-                        client_set[0], _time.time() - t0, str(e)[:120]))
-                    continue
-        except Exception as e:
-            dlog('  yt-dlp fallback unavailable: %s' % str(e)[:120])
+    if not winner:
+        for client_set in (['android', 'android_creator'], ['tv_embedded'], ['web']):
+            try:
+                with load_ytdlp().YoutubeDL(_ytdlp_stream_opts(
+                        extractor_args={'youtube': {'player_client': client_set}})) as ydl_fb:
+                    winner = _resolve_with_ytdlp(video_id, ydl_fb, 'yt-dlp:%s' % client_set[0])
+            except Exception as e:
+                dlog('  yt-dlp fallback unavailable: %s' % str(e)[:120])
+            if winner:
+                break
+    if winner:
+        stream_url, source, chosen_fmt = winner
 
     # Tier 3: Piped instances fallback
     if not stream_url:
@@ -1912,7 +1850,7 @@ def api_artist():
 
         if not songs and _is_valid_video_id(c_id):
             try:
-                import yt_dlp
+                yt_dlp = load_ytdlp()
                 url = f"https://www.youtube.com/channel/{c_id}"
                 ydl_opts = {
                     'extract_flat': True,
@@ -2046,7 +1984,7 @@ def api_album():
 
         if not songs and _ALBUM_ID_RE.match(album_id):
             try:
-                import yt_dlp
+                yt_dlp = load_ytdlp()
                 url = f"https://www.youtube.com/playlist?list={album_id}"
                 ydl_opts = {
                     'extract_flat': True,
@@ -2618,6 +2556,9 @@ def _basic_recommendations_fallback(artist_names):
     return results
 
 
+HIT_LIST_PLAYLIST = 'RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs'  # "The Hit List"
+
+
 @app.route('/api/home-recommendations')
 @rate_limited('metadata')
 @cached_json(HOME_CACHE, lambda: None if request.args.get('refresh') == '1' else 'home::%s::%s' % (
@@ -2643,50 +2584,51 @@ def api_home_recommendations():
     seen_ids = set(seed_ids)
     seen_fingerprints = set()
 
+    def add(t):
+        """Append a ytmusicapi track unless it is junk or already listed."""
+        vid = t.get('videoId')
+        if not vid or vid in seen_ids:
+            return False
+        if t.get('videoType') in ('MUSIC_VIDEO_TYPE_UGC', 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE'):
+            return False
+        dur_s = t.get('duration_seconds') or _length_to_seconds(t.get('length'))
+        if dur_s and (dur_s < 60 or dur_s > 900):
+            return False
+        t_title = t.get('title', '') or ''
+        t_artists = t.get('artists') or []
+        t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
+        if _is_ai_music(t_title, t_artist):
+            return False
+        fp = get_song_fingerprint(t_title, t_artist)
+        if fp in seen_fingerprints:
+            return False
+        seen_ids.add(vid)
+        if fp:
+            seen_fingerprints.add(fp)
+        thumbs = t.get('thumbnail') or t.get('thumbnails') or []
+        if isinstance(thumbs, dict):
+            thumbs = [thumbs]
+        results.append({
+            'id': vid,
+            'title': t_title,
+            'url': f'https://music.youtube.com/watch?v={vid}',
+            'thumbnail': thumbs[-1].get('url', '') if thumbs else '',
+            'durationRaw': t.get('length') or t.get('duration') or '',
+            'durationInSec': dur_s or 0,
+            'artistId': t_artists[0].get('id') if t_artists else None,
+            'channel': {'name': t_artist},
+        })
+        return True
+
     if not seed_ids and not artist_names:
-        # Default / initial app launch recommendations: search top trending music hits
+        # First launch, nothing played yet: YT Music's own current-hits
+        # playlist. Searching for the words "Top Hits" returned songs *called*
+        # Top Hits, by channels nobody has heard of.
         try:
-            yt = get_ytmusic()
-            for kw in ('Top Hits', 'Trending Music', 'Pop Music'):
-                if len(results) >= 20:
-                    break
-                try:
-                    search_res = yt.search(kw, filter='songs')
-                    for song in search_res:
-                        vid = song.get('videoId')
-                        if not vid or vid in seen_ids:
-                            continue
-                        s_title = song.get('title', '')
-                        s_artists = song.get('artists', [])
-                        s_artist = s_artists[0].get('name') if s_artists else 'Unknown Artist'
-                        if _is_ai_music(s_title, s_artist):
-                            continue
-                        s_fp = get_song_fingerprint(s_title, s_artist)
-                        if s_fp in seen_fingerprints:
-                            continue
-
-                        seen_ids.add(vid)
-                        if s_fp:
-                            seen_fingerprints.add(s_fp)
-
-                        thumb = song.get('thumbnails')[-1].get('url') if song.get('thumbnails') else ''
-                        results.append({
-                            'id': vid,
-                            'title': s_title,
-                            'url': f'https://music.youtube.com/watch?v={vid}',
-                            'thumbnail': thumb,
-                            'durationRaw': song.get('duration') or '',
-                            'durationInSec': song.get('duration_seconds') or 0,
-                            'artistId': s_artists[0].get('id') if s_artists else None,
-                            'channel': {'name': s_artist},
-                        })
-                        if len(results) >= 20:
-                            break
-                except Exception as e_kw:
-                    print(f"ytmusicapi default search for '{kw}' failed:", e_kw)
-                    continue
+            for t in get_ytmusic().get_playlist(HIT_LIST_PLAYLIST, limit=100)['tracks']:
+                add(t)
         except Exception as e:
-            print("ytmusicapi default recommendations failed:", e)
+            print("hit list failed:", e)
 
         # Fallback to Piped search if needed
         if len(results) < 8:
@@ -2730,53 +2672,17 @@ def api_home_recommendations():
         return jsonify(results[:20])
 
     # --- Primary: YT Music radio seeded by the user's recent/liked tracks ---
-    try:
-        yt = get_ytmusic()
-        for vid in seed_ids:
-            if len(results) >= 20:
-                break
-            try:
-                watch = yt.get_watch_playlist(videoId=vid, limit=10)
-            except Exception:
-                continue
-            for t in watch.get('tracks', []):
-                tvid = t.get('videoId')
-                if not tvid or tvid in seen_ids:
-                    continue
+    # One station per seed, taking turns: the first seed's station alone used to
+    # fill the whole list, so the feed only ever reflected the last song played.
+    def station(vid):
+        return lambda: get_ytmusic().get_watch_playlist(
+            videoId=vid, limit=25, radio=True).get('tracks', [])
 
-                t_title = t.get('title', '') or ''
-                t_artists = t.get('artists', [])
-                t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
-                if _is_ai_music(t_title, t_artist):
-                    continue
-                t_fp = get_song_fingerprint(t_title, t_artist)
-                if t_fp in seen_fingerprints:
-                    continue
-
-                seen_ids.add(tvid)
-                if t_fp:
-                    seen_fingerprints.add(t_fp)
-
-                thumb = ''
-                th = t.get('thumbnail')
-                if isinstance(th, list) and th:
-                    thumb = th[-1].get('url', '')
-                elif isinstance(th, dict):
-                    thumb = th.get('url', '')
-                results.append({
-                    'id': tvid,
-                    'title': t_title,
-                    'url': f'https://music.youtube.com/watch?v={tvid}',
-                    'thumbnail': thumb,
-                    'durationRaw': t.get('length', '') or '',
-                    'durationInSec': t.get('duration_seconds') or 0,
-                    'artistId': t_artists[0].get('id') if t_artists else None,
-                    'channel': {'name': t_artist},
-                })
-                if len(results) >= 20:
-                    break
-    except Exception as e:
-        print("ytmusicapi home recommendations failed, falling back to Piped:", e)
+    stations = [iter(t or []) for t in _run_parallel([station(v) for v in seed_ids])]
+    while stations and len(results) < 40:
+        for st in list(stations):
+            if not any(add(t) for t in st):
+                stations.remove(st)
 
     # --- Fallback / top-up: Piped searches based on favourite artists ---
     if len(results) < 8 and artist_names:
@@ -2818,7 +2724,7 @@ def api_home_recommendations():
                     continue
 
     random.shuffle(results)
-    return jsonify(results[:20])
+    return jsonify(results)
 
 
 @app.route('/api/ai-recommend')
@@ -3035,6 +2941,46 @@ def api_serve_downloaded_audio(video_id):
     return jsonify({'error': 'File not found'}), 404
 
 
+def _fetch_to_file(url, path, chunk_bytes=4 * 1024 * 1024):
+    """Download `url` completely into `path` and return its size, or raise.
+
+    Asks for bounded ranges: googlevideo throttles one open-ended request to
+    about playback speed, so a six-minute song took three minutes to save and
+    the app had long given up. A dropped connection resumes where it stopped.
+    """
+    pos, total, failures = 0, None, 0
+    with open(path, 'wb') as f:
+        while total is None or pos < total:
+            try:
+                with http_requests.get(url, headers={
+                    'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile)',
+                    'Range': 'bytes=%d-%d' % (pos, pos + chunk_bytes - 1),
+                }, stream=True, timeout=30) as r:
+                    if r.status_code == 206:
+                        total = int(r.headers['Content-Range'].rsplit('/', 1)[1])
+                    elif r.status_code == 200 and pos == 0:
+                        total = int(r.headers['Content-Length'])  # Range ignored: whole file
+                    else:
+                        raise ValueError('HTTP %s at byte %d' % (r.status_code, pos))
+                    if total > _MAX_DOWNLOAD_BYTES:
+                        raise ValueError('Download exceeds size limit')
+                    before = pos
+                    for chunk in r.iter_content(chunk_size=65536):
+                        f.write(chunk)
+                        pos += len(chunk)
+                    if pos == before:
+                        raise ValueError('empty response at byte %d' % pos)
+                    failures = 0
+            except http_requests.RequestException:
+                failures += 1
+                if failures >= 4:
+                    raise
+                _time.sleep(failures)
+    if pos != total:
+        raise ValueError('got %d of %d bytes' % (pos, total))
+    return pos
+
+
 @app.route('/api/download', methods=['GET', 'POST'])
 @rate_limited('download')
 def api_download_track():
@@ -3076,61 +3022,35 @@ def api_download_track():
     dlog(f"DOWNLOAD start id={clean_id} title='{title}'")
 
     # 1. Resolve stream URL
-    stream_url, source, chosen_fmt, _ = resolve_stream_url(clean_id)
+    stream_url, _, _, _ = resolve_stream_url(clean_id)
     if not stream_url:
         dlog(f"DOWNLOAD FAIL id={clean_id} (could not resolve stream URL)")
         return jsonify({'ok': False, 'error': 'Could not resolve audio stream URL'}), 502
 
     # 2. Download audio stream to file with size cap
-    download_success = False
-    written_bytes = 0
     temp_path = os.path.join(DOWNLOADS_DIR, f"{clean_id}_{int(_time.time()*1000)}.tmp")
-
+    written_bytes = 0
     try:
-        with http_requests.get(stream_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}, stream=True, timeout=30, allow_redirects=True) as req:
-            if req.status_code == 200:
-                with open(temp_path, 'wb') as f:
-                    for chunk in req.iter_content(chunk_size=65536):
-                        if chunk:
-                            written_bytes += len(chunk)
-                            if written_bytes > _MAX_DOWNLOAD_BYTES:
-                                raise ValueError('Download exceeds size limit')
-                            f.write(chunk)
-                    f.flush()
-                if written_bytes > 5000:
-                    download_success = True
-    except Exception as e:
-        dlog(f"DOWNLOAD requests stream error: {e}")
-
-    if not download_success:
         try:
-            import urllib.request
-            req_obj = urllib.request.Request(stream_url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_obj, timeout=30) as resp:
-                with open(temp_path, 'wb') as f:
-                    written_bytes = 0
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        written_bytes += len(chunk)
-                        if written_bytes > _MAX_DOWNLOAD_BYTES:
-                            raise ValueError('Download exceeds size limit')
-                        f.write(chunk)
-                    f.flush()
-            if written_bytes > 5000:
-                download_success = True
+            written_bytes = _fetch_to_file(stream_url, temp_path)
         except Exception as e:
-            dlog(f"DOWNLOAD urllib stream error: {e}")
+            # Most often a cached URL that died early: one retry with a new one.
+            dlog(f"DOWNLOAD retry with a fresh URL: {str(e)[:120]}")
+            stream_url, _, _, _ = resolve_stream_url(clean_id, force_refresh=True)
+            if stream_url:
+                written_bytes = _fetch_to_file(stream_url, temp_path)
+    except Exception as e:
+        dlog(f"DOWNLOAD stream error: {str(e)[:120]}")
+        written_bytes = 0
 
-    if not download_success or written_bytes < 5000:
+    if written_bytes < 5000:
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
             except Exception:
                 pass
-            dlog(f"DOWNLOAD FAIL id={clean_id} written_bytes={written_bytes}")
-        return jsonify({'ok': False, 'error': 'Downloaded audio file is invalid'}), 502
+        dlog(f"DOWNLOAD FAIL id={clean_id} written_bytes={written_bytes}")
+        return jsonify({'ok': False, 'error': 'Download failed, check your connection'}), 502
 
     try:
         os.replace(temp_path, filepath)
@@ -3424,7 +3344,7 @@ def start_server(host='127.0.0.1', port=5000):
             ).start()
         # Pre-warm the expensive singletons in the background so the first
         # search and the first song don't pay their construction cost.
-        _threading.Thread(target=get_ytdlp_instance, daemon=True).start()
+        _threading.Thread(target=_prepare_ytdlp, daemon=True).start()
         _threading.Thread(target=_prewarm_ytmusic, daemon=True).start()
         # Sweep once at startup: the previous run may have been killed
         # mid-download, leaving partial files behind.

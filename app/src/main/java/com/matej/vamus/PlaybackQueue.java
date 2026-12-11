@@ -71,6 +71,10 @@ public class PlaybackQueue {
     private boolean shuffle;
     private boolean autoplay = true;
     private Track pendingNext;
+    // The last song the user chose, as opposed to one autoplay found. Kept here
+    // so the station survives the UI being closed and opened again; seeding from
+    // the previous autoplay pick instead wandered off within three songs.
+    private Track radioAnchor;
 
     private final Random random = new Random();
 
@@ -160,6 +164,15 @@ public class PlaybackQueue {
         pendingNext = (track == null || track.streamUrl.isEmpty()) ? null : track;
     }
 
+    /** The song autoplay should keep matching; the current one if nothing was chosen. */
+    public synchronized Track getRadioAnchor() {
+        return radioAnchor != null ? radioAnchor : currentTrack;
+    }
+
+    public synchronized void setRadioAnchor(Track track) {
+        radioAnchor = track;
+    }
+
     public synchronized String getCurrentTrackId() {
         return currentTrackId;
     }
@@ -217,11 +230,27 @@ public class PlaybackQueue {
         return prev;
     }
 
+    /** True if the current track would end with nothing lined up, so autoplay has to find a song. */
+    public synchronized boolean needsRadio() {
+        return autoplay && pendingNext == null && upcoming.isEmpty() && !"one".equals(repeat)
+                && !("all".equals(repeat) && !context.isEmpty());
+    }
+
+    /** What plays next, or null when that is not decided yet (shuffle, radio, end of queue). */
+    public synchronized Track peekNext() {
+        if (pendingNext != null) return pendingNext;
+        return shuffle || upcoming.isEmpty() || "one".equals(repeat) ? null : upcoming.get(0);
+    }
+
     private Result advance(boolean honorRepeatOne) {
         Track hint = pendingNext;
         pendingNext = null;
 
         if (hint != null) {
+            // A hint from outside the queue is an autoplay pick.
+            if (indexOf(upcoming, hint.trackId) >= 0 || indexOf(context, hint.trackId) >= 0) {
+                radioAnchor = hint;
+            }
             // Drop it from the queue as well. Not doing so meant that once the
             // WebView went to sleep the very next native advance popped the same
             // track straight back off the queue and replayed it.
@@ -278,6 +307,7 @@ public class PlaybackQueue {
         if (!pick.trackId.equals(currentTrackId)) pushHistory(currentTrack);
         currentTrack = pick;
         currentTrackId = pick.trackId;
+        radioAnchor = pick;
         return pick;
     }
 

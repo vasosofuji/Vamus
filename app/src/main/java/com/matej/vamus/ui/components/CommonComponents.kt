@@ -872,7 +872,8 @@ fun TrackSquareCard(
             .padding(8.dp)
     ) {
         ArtworkImage(
-            primaryUrl = track.thumbnail,
+            primaryUrl = track.artworkLarge,
+            fallbackUrl = track.thumbnail,
             contentDescription = track.title,
             modifier = Modifier
                 .fillMaxWidth()

@@ -20,6 +20,12 @@ data class Track(
     val fileSize: Long = 0L,
     val downloadedAt: Long = 0L
 ) {
+    /** YT Music hands out 60-120 px covers; the same image is served at any size. */
+    val artworkLarge: String
+        get() = if ("googleusercontent.com" in thumbnail) {
+            thumbnail.replace(ARTWORK_SIZE, "=w544-h544-l90-rj")
+        } else thumbnail
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("title", title)
@@ -36,6 +42,8 @@ data class Track(
     }
 
     companion object {
+        private val ARTWORK_SIZE = Regex("=(w\\d+-h\\d+|s\\d+)[^?]*$")
+
         fun fromJson(obj: JSONObject?): Track? {
             if (obj == null) return null
             val id = obj.optString("id", "").trim()

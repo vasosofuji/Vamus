@@ -232,7 +232,9 @@ class UserStore(
                     autoplayEnabled = remoteData.optBoolean("autoplayEnabled", latest.settings.autoplayEnabled),
                     crossfadeEnabled = remoteData.optBoolean("crossfadeEnabled", latest.settings.crossfadeEnabled),
                     crossfadeDurationSec = remoteData.optInt("crossfadeDuration", latest.settings.crossfadeDurationSec)
-                        .coerceIn(1, 12)
+                        .coerceIn(1, 12),
+                    crossfadeCurve = CrossfadeCurve.fromWire(remoteData.optInt("crossfadeCurve", latest.settings.crossfadeCurve.wire)),
+                    crossfadeOnSkip = remoteData.optBoolean("crossfadeOnSkip", latest.settings.crossfadeOnSkip)
                 )
                 val restored = latest.copy(
                     likedSongs = mergedLiked,

@@ -237,7 +237,8 @@ fun FullPlayerSheet(
                                 .shadow(20.dp, RoundedCornerShape(12.dp))
                         ) {
                             ArtworkImage(
-                                primaryUrl = displayTrack.thumbnail,
+                                primaryUrl = displayTrack.artworkLarge,
+                                fallbackUrl = displayTrack.thumbnail,
                                 contentDescription = displayTrack.title,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxSize()

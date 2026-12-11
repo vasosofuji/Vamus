@@ -1,6 +1,7 @@
 package com.matej.vamus
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -9,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.system.Os
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -183,6 +185,7 @@ class MainActivity : ComponentActivity() {
             Thread({
                 try {
                     if (!Python.isStarted()) {
+                        Os.setenv("VAMUS_DATA_DIR", backendDataDir(appCtx).path, true)
                         Python.start(AndroidPlatform(appCtx))
                     }
                     val py = Python.getInstance()
@@ -193,6 +196,23 @@ class MainActivity : ComponentActivity() {
             }, "vamus-python-server").start()
         }
         viewModel.onBackendServerStarted()
+    }
+
+    /**
+     * Where the backend keeps downloads and the library copy. They used to sit
+     * next to app.py, in a folder Chaquopy deletes whenever the APK changes, so
+     * every app update threw away all offline songs. Moves them out of there
+     * once; must run before Python starts, because that is what deletes them.
+     */
+    private fun backendDataDir(ctx: Context): File {
+        val dir = File(ctx.filesDir, "vamus").apply { mkdirs() }
+        val old = File(ctx.filesDir, "chaquopy/AssetFinder/app")
+        for (name in listOf("downloads", "vamus_user_data.json")) {
+            val from = File(old, name)
+            val to = File(dir, name)
+            if (from.exists() && !to.exists()) from.renameTo(to)
+        }
+        return dir
     }
 
     private fun copyDownsampledImageToInternalStorage(uri: Uri, prefix: String): String? {

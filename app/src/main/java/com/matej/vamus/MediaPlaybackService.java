@@ -484,9 +484,14 @@ public class MediaPlaybackService extends Service {
     private static volatile boolean crossfadeEnabled = false;
     private static volatile int crossfadeDurationMs = 5000;
     private static volatile int crossfadeCurve = CURVE_EQUAL_POWER;
+    private static volatile boolean crossfadeOnSkip = false;
     private String nativeFadeTriggeredUrl = null;
 
-    public static void setCrossfadePrefs(boolean enabled, int durationMs, int curve) {
+    /** A skip blends quickly; a full-length fade on every tap feels laggy. */
+    public static final int MAX_SKIP_FADE_MS = 3000;
+
+    public static void setCrossfadePrefs(boolean enabled, int durationMs, int curve, boolean onSkip) {
+        crossfadeOnSkip = onSkip;
         crossfadeEnabled = enabled;
         crossfadeDurationMs = Math.max(500, durationMs);
         crossfadeCurve = curve;
@@ -631,7 +636,7 @@ public class MediaPlaybackService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         ensureForeground();
         String action = intent != null ? intent.getAction() : null;
-        if (action == null) return START_STICKY;
+        if (action == null) return START_NOT_STICKY;
         switch (action) {
             case "STOP_FOREGROUND": stopSelfSafely(); break;
             // Notification buttons post straight to the service. They used to
@@ -642,7 +647,17 @@ public class MediaPlaybackService extends Service {
             case "ACTION_PLAY_PAUSE": togglePlayPause(); break;
             default: break;
         }
-        return START_STICKY;
+        // Not sticky: the queue lives in memory, so a service the system
+        // restarted after killing the app has nothing to play and would only
+        // leave a "Loading playback..." notification behind.
+        return START_NOT_STICKY;
+    }
+
+    /** Swiped from recents: keep playing if music is on, otherwise leave nothing behind. */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (!cachedIsPlaying) stopSelfSafely();
+        super.onTaskRemoved(rootIntent);
     }
 
     public boolean isForegroundActive() {
@@ -707,6 +722,12 @@ public class MediaPlaybackService extends Service {
     }
 
     // ----------------------------------------------------------- ExoPlayer
+    private static final androidx.media3.common.AudioAttributes MUSIC_ATTRIBUTES =
+            new androidx.media3.common.AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build();
+
     private ExoPlayer buildPlayer() {
         // Fast playback startup (1000ms buffer) and solid re-buffering (1000ms buffer with 30s back-buffer for instant back-seeking).
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
@@ -757,16 +778,10 @@ public class MediaPlaybackService extends Service {
             };
         }
 
-        androidx.media3.common.AudioAttributes audioAttributes =
-                new androidx.media3.common.AudioAttributes.Builder()
-                        .setUsage(C.USAGE_MEDIA)
-                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                        .build();
-
         ExoPlayer p = new ExoPlayer.Builder(this)
                 .setLoadControl(loadControl)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
-                .setAudioAttributes(audioAttributes, true)
+                .setAudioAttributes(MUSIC_ATTRIBUTES, true)
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
@@ -799,6 +814,10 @@ public class MediaPlaybackService extends Service {
                     }
                     if (bridge != null) {
                         bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, false);
+                        // The session was told "playing from 0" when the song
+                        // was requested; without this the lock screen runs
+                        // ahead by however long the stream took to start.
+                        bridge.publishPlaybackState(active, cachedPositionMs, cachedDurationMs);
                     }
                 }
             } else if (state == Player.STATE_BUFFERING) {
@@ -830,7 +849,13 @@ public class MediaPlaybackService extends Service {
         }
 
         @Override
+        public void onPlaybackSuppressionReasonChanged(int reason) {
+            syncFadingOutPlayer();
+        }
+
+        @Override
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+            syncFadingOutPlayer();
             PlaybackBridge bridge = PlaybackBridge.getInstance();
             if (!playWhenReady) {
                 if (player != null) {
@@ -977,6 +1002,10 @@ public class MediaPlaybackService extends Service {
         } catch (Exception ignored) {}
         // The outgoing song must no longer drive auto-advance or error retries.
         try { outgoing.removeListener(mainListener); } catch (Exception ignored) {}
+        // Nor may it hold audio focus. Each player requests focus for itself,
+        // so the incoming one took it and Android paused the outgoing song on
+        // the spot: the volume ramp ran on a track that was already silent.
+        try { outgoing.setAudioAttributes(MUSIC_ATTRIBUTES, false); } catch (Exception ignored) {}
         player = null;
         // Builds a fresh `player` for the incoming track (and drops any older fade).
         startPlayback(url, 0L);
@@ -993,6 +1022,19 @@ public class MediaPlaybackService extends Service {
         if (outRemaining > 0) fadeMs = Math.min(fadeMs, outRemaining);
         dbg("crossfade start fadeMs=" + fadeMs + " curve=" + crossfadeCurve);
         rampCrossfade(Math.max(300L, fadeMs));
+    }
+
+    /** Paused by the user, or silenced by the system (call, navigation prompt). */
+    private static boolean isHeld(ExoPlayer p) {
+        return !p.getPlayWhenReady()
+                || p.getPlaybackSuppressionReason() != Player.PLAYBACK_SUPPRESSION_REASON_NONE;
+    }
+
+    /** The outgoing song no longer reacts to focus itself, so it follows `player`. */
+    private void syncFadingOutPlayer() {
+        if (fadingOutPlayer != null && player != null) {
+            fadingOutPlayer.setPlayWhenReady(!isHeld(player));
+        }
     }
 
     private void cancelCrossfadeRamp() {
@@ -1025,7 +1067,7 @@ public class MediaPlaybackService extends Service {
                 float inProgress = 1f;
                 try {
                     // Hold the fade while paused so Resume continues it.
-                    boolean paused = in != null && !in.getPlayWhenReady();
+                    boolean paused = in != null && isHeld(in);
                     if (!paused) {
                         ExoPlayer out = fadingOutPlayer;
                         if (out != null) {
@@ -1120,6 +1162,7 @@ public class MediaPlaybackService extends Service {
                             bridge.notifyTick(cachedPositionMs, cachedDurationMs, active, buffering);
                             // startCrossfade() restarts the ticker itself.
                             if (maybeStartNativeCrossfade(bridge, active, buffering)) return;
+                            prepareNextNatively(bridge);
                         }
                         keepTicking = active || crossfadeRamp != null;
                     }
@@ -1275,7 +1318,8 @@ public class MediaPlaybackService extends Service {
                         && !r.track.streamUrl.isEmpty()) {
                     rememberNativelyPlayed(r.track.trackId);
                     bridge.updateMetadataFromService(r.track);
-                    startPlayback(r.track.streamUrl, 0L);
+                    play(r.track.streamUrl, crossfadeEnabled && crossfadeOnSkip && cachedIsPlaying,
+                            Math.min(crossfadeDurationMs, MAX_SKIP_FADE_MS));
                     bridge.notifyAdvanced(r.track);
                 } else if (r.outcome == PlaybackQueue.Outcome.RADIO) {
                     fetchRadioAndPlayNatively();
@@ -1400,121 +1444,154 @@ public class MediaPlaybackService extends Service {
         return !combined.isEmpty() && AI_MUSIC_PATTERN.matcher(combined).find();
     }
 
+    private interface RadioCallback {
+        void onPicked(PlaybackQueue.Track track);
+    }
+
+    // Songs of the last radio answer that have not played yet, and the song it
+    // was asked for. Used up in order before asking again.
+    private final java.util.ArrayDeque<PlaybackQueue.Track> radioStation = new java.util.ArrayDeque<>();
+    private String radioStationSeedId = null;
+    private String nextPreparedFor = null;
+
+    /**
+     * While the UI is gone nobody lines up the next song, so the radio was only
+     * asked once the current one had ended: silence, then a hard cut.
+     */
+    private void prepareNextNatively(PlaybackBridge bridge) {
+        if (bridge.hasListener() || currentUrl == null || currentUrl.equals(nextPreparedFor)
+                || cachedPositionMs < 6_000L) return;
+        nextPreparedFor = currentUrl;
+        final PlaybackQueue queue = bridge.getPlaybackQueue();
+        if (!queue.needsRadio()) {
+            PlaybackQueue.Track next = queue.peekNext();
+            if (next != null) precacheHead(this, next.streamUrl);
+            return;
+        }
+        nextRadioTrack(picked -> {
+            if (picked == null || !queue.needsRadio()) return;
+            dbg("native radio lined up -> " + picked.trackId);
+            queue.setPendingNext(picked);
+            precacheHead(this, picked.streamUrl);
+        });
+    }
+
     private void fetchRadioAndPlayNatively() {
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                java.net.HttpURLConnection conn = null;
-                try {
-                    if (currentUrl == null) return;
-                    final String shortIdStr = shortId(currentUrl);
-                    rememberNativelyPlayed(shortIdStr);
-
-                    StringBuilder excluded = new StringBuilder();
-                    java.util.Set<String> playedSnapshot;
-                    synchronized (nativelyPlayedTrackIds) {
-                        playedSnapshot = new java.util.HashSet<>(nativelyPlayedTrackIds);
-                    }
-                    for (String pid : playedSnapshot) {
-                        if (excluded.length() > 0) excluded.append(",");
-                        excluded.append(pid);
-                    }
-
-                    PlaybackBridge bridge = PlaybackBridge.getInstance();
-                    final String base = (bridge != null) ? bridge.getApiBaseUrl() : "http://127.0.0.1:5000";
-                    String curTitle = (bridge != null && bridge.getCurrentTitle() != null) ? bridge.getCurrentTitle() : "";
-                    String curArtist = (bridge != null && bridge.getCurrentArtist() != null) ? bridge.getCurrentArtist() : "";
-                    String u = base + "/api/radio?id=" + java.net.URLEncoder.encode(shortIdStr, "UTF-8")
-                            + "&excludeIds=" + java.net.URLEncoder.encode(excluded.toString(), "UTF-8");
-                    if (!curTitle.isEmpty()) {
-                        u += "&title=" + java.net.URLEncoder.encode(curTitle, "UTF-8");
-                    }
-                    if (!curArtist.isEmpty()) {
-                        u += "&artist=" + java.net.URLEncoder.encode(curArtist, "UTF-8");
-                    }
-                    conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
-                    conn.setConnectTimeout(6000);
-                    conn.setReadTimeout(6000);
-                    if (conn.getResponseCode() == 200) {
-                        StringBuilder sb = new StringBuilder();
-                        try (java.io.BufferedReader reader = new java.io.BufferedReader(
-                                new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"))) {
-                            String line;
-                            while ((line = reader.readLine()) != null) sb.append(line);
-                        }
-
-                        org.json.JSONArray arr = new org.json.JSONArray(sb.toString());
-                        org.json.JSONObject objToPlay = null;
-                        for (int i = 0; i < arr.length(); i++) {
-                            org.json.JSONObject candidate = arr.getJSONObject(i);
-                            String cid = candidate.optString("id");
-                            String cTitle = candidate.optString("title", "");
-                            String cArtist = candidate.optJSONObject("channel") != null
-                                    ? candidate.optJSONObject("channel").optString("name", "")
-                                    : candidate.optString("artist", "");
-                            if (isLikelyAiTrack(cTitle, cArtist)) continue;
-                            if (cid != null && !cid.isEmpty() && !cid.equals(shortIdStr) && !playedSnapshot.contains(cid)) {
-                                objToPlay = candidate;
-                                break;
-                            }
-                        }
-                        if (objToPlay == null && arr.length() > 0) {
-                            for (int i = 0; i < arr.length(); i++) {
-                                org.json.JSONObject candidate = arr.getJSONObject(i);
-                                String cid = candidate.optString("id");
-                                String cTitle = candidate.optString("title", "");
-                                String cArtist = candidate.optJSONObject("channel") != null
-                                        ? candidate.optJSONObject("channel").optString("name", "")
-                                        : candidate.optString("artist", "");
-                                if (isLikelyAiTrack(cTitle, cArtist)) continue;
-                                if (cid != null && !cid.isEmpty() && !cid.equals(shortIdStr)) {
-                                    objToPlay = candidate;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (objToPlay != null) {
-                            final String nextId = objToPlay.optString("id");
-                            rememberNativelyPlayed(nextId);
-                            final String title = objToPlay.optString("title", "");
-                            final String artist = objToPlay.optJSONObject("channel") != null ? objToPlay.optJSONObject("channel").optString("name", "") : objToPlay.optString("artist", "");
-                            final String thumb = objToPlay.optString("thumbnail", "");
-                            final String streamUrl = base + "/api/stream?id=" + java.net.URLEncoder.encode(nextId, "UTF-8");
-
-                            mainHandler.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    dbg("native radio advance -> id=" + nextId);
-                                    PlaybackBridge bridge = PlaybackBridge.getInstance();
-                                    if (bridge != null) {
-                                        PlaybackQueue.Track picked = new PlaybackQueue.Track(
-                                                nextId, streamUrl, title, artist, thumb);
-                                        bridge.applyPendingNextMetadata(picked);
-                                        bridge.notifyAdvanced(picked);
-                                    }
-                                    startPlayback(streamUrl, 0L);
-                                }
-                            });
-                            return;
-                        }
-                    }
-                } catch (Exception e) {
-                    dbg("fetchRadioAndPlayNatively EXCEPTION: " + e);
-                } finally {
-                    if (conn != null) conn.disconnect();
-                }
-
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        onPlaybackFinished();
-                    }
-                });
+        nextRadioTrack(picked -> {
+            PlaybackBridge bridge = PlaybackBridge.getInstance();
+            if (picked == null || bridge == null) {
+                onPlaybackFinished();
+                return;
             }
+            dbg("native radio advance -> id=" + picked.trackId);
+            rememberNativelyPlayed(picked.trackId);
+            bridge.applyPendingNextMetadata(picked);
+            bridge.notifyAdvanced(picked);
+            startPlayback(picked.streamUrl, 0L);
+        });
+    }
+
+    /** Hands over the next radio song on the main thread, or null if there is none. */
+    private void nextRadioTrack(final RadioCallback callback) {
+        final PlaybackBridge bridge = PlaybackBridge.getInstance();
+        if (currentUrl == null || bridge == null) return;
+        final PlaybackQueue queue = bridge.getPlaybackQueue();
+        final String currentId = shortId(currentUrl);
+        final PlaybackQueue.Track current = new PlaybackQueue.Track(
+                currentId, currentUrl, bridge.getCurrentTitle(), bridge.getCurrentArtist(), "");
+        final PlaybackQueue.Track anchor = queue.getRadioAnchor() != null ? queue.getRadioAnchor() : current;
+
+        final java.util.Set<String> heard = new java.util.HashSet<>();
+        final java.util.List<String> heardTitles = new java.util.ArrayList<>();
+        synchronized (nativelyPlayedTrackIds) {
+            heard.addAll(nativelyPlayedTrackIds);
+        }
+        for (PlaybackQueue.Track t : queue.historySnapshot()) {
+            heard.add(t.trackId);
+            heardTitles.add(t.title);
+        }
+        heard.add(currentId);
+        heardTitles.add(current.title);
+
+        if (anchor.trackId.equals(radioStationSeedId)) {
+            PlaybackQueue.Track ready = pollRadioStation(heard);
+            if (ready != null) {
+                callback.onPicked(ready);
+                return;
+            }
+        }
+        new Thread(() -> {
+            PlaybackQueue.Track seed = anchor;
+            java.util.List<PlaybackQueue.Track> found = fetchRadio(bridge, seed, heard, heardTitles);
+            if (found.isEmpty() && !anchor.trackId.equals(currentId)) {
+                // Everything near the chosen song has played; go on from here.
+                seed = current;
+                found = fetchRadio(bridge, seed, heard, heardTitles);
+            }
+            final PlaybackQueue.Track usedSeed = seed;
+            final java.util.List<PlaybackQueue.Track> station = found;
+            mainHandler.post(() -> {
+                // The user picked something else while this loaded.
+                if (!currentId.equals(shortId(currentUrl))) return;
+                radioStation.clear();
+                radioStation.addAll(station);
+                radioStationSeedId = usedSeed.trackId;
+                if (!station.isEmpty()) queue.setRadioAnchor(usedSeed);
+                callback.onPicked(pollRadioStation(heard));
+            });
         }).start();
     }
 
+    private PlaybackQueue.Track pollRadioStation(java.util.Set<String> heard) {
+        PlaybackQueue.Track t;
+        while ((t = radioStation.poll()) != null) {
+            if (!heard.contains(t.trackId)) return t;
+        }
+        return null;
+    }
+
+    private static java.util.List<PlaybackQueue.Track> fetchRadio(PlaybackBridge bridge,
+                                                                  PlaybackQueue.Track seed,
+                                                                  java.util.Set<String> heard,
+                                                                  java.util.List<String> heardTitles) {
+        java.util.List<PlaybackQueue.Track> out = new java.util.ArrayList<>();
+        java.net.HttpURLConnection conn = null;
+        try {
+            String base = bridge.getApiBaseUrl();
+            String u = base + "/api/radio?id=" + java.net.URLEncoder.encode(seed.trackId, "UTF-8")
+                    + "&excludeIds=" + java.net.URLEncoder.encode(android.text.TextUtils.join(",", heard), "UTF-8")
+                    + "&excludeTitles=" + java.net.URLEncoder.encode(android.text.TextUtils.join("|", heardTitles), "UTF-8")
+                    + "&title=" + java.net.URLEncoder.encode(seed.title, "UTF-8")
+                    + "&artist=" + java.net.URLEncoder.encode(seed.artist, "UTF-8");
+            conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(15000);
+            if (conn.getResponseCode() != 200) return out;
+            StringBuilder sb = new StringBuilder();
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+            }
+            org.json.JSONArray arr = new org.json.JSONArray(sb.toString());
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.getJSONObject(i);
+                String id = o.optString("id");
+                String title = o.optString("title", "");
+                org.json.JSONObject channel = o.optJSONObject("channel");
+                String artist = channel != null ? channel.optString("name", "") : o.optString("artist", "");
+                if (id.isEmpty() || isLikelyAiTrack(title, artist)) continue;
+                out.add(new PlaybackQueue.Track(id,
+                        base + "/api/stream?id=" + java.net.URLEncoder.encode(id, "UTF-8"),
+                        title, artist, o.optString("thumbnail", "")));
+            }
+        } catch (Exception e) {
+            dbg("fetchRadio EXCEPTION: " + e);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return out;
+    }
 
     private void onPlaybackStalled() {
         dbg("STALLED (too many consecutive failures) — stopping");

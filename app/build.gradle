@@ -29,7 +29,7 @@ android {
         // workflow uses to fill update.json, so the two can never disagree.
         // It must only ever increase; 1.1.0 -> 10100 is above every older
         // build (the last one was 101).
-        versionName "1.1.0"
+        versionName "1.1.1"
         versionCode versionName.tokenize('.').collect { it as int }.with { it[0] * 10000 + it[1] * 100 + it[2] }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -41,7 +41,9 @@ android {
             pip {
                 install "flask"
                 install "requests"
-                install "yt-dlp"
+                // The floor makes a build pick up this release or newer; the app
+                // then keeps itself current (see ytdlp_update.py).
+                install "yt-dlp>=2026.12.6"
                 install "ytmusicapi"
             }
         }

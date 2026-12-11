@@ -351,4 +351,43 @@ public class PlaybackQueueTest {
                     !played.get(i).equals(played.get(i - 1)));
         }
     }
+
+    /** Lining up radio early is only right when the queue would really ask for it. */
+    @Test
+    public void needsRadioAgreesWithWhatHappensAtTheEndOfTheSong() {
+        for (String repeat : new String[]{"none", "one", "all"}) {
+            for (boolean autoplay : new boolean[]{true, false}) {
+                for (String next : new String[]{"", "B"}) {
+                    for (boolean hint : new boolean[]{true, false}) {
+                        PlaybackQueue q = new PlaybackQueue();
+                        q.setContext(next.isEmpty() ? list() : list(next), list("A", "B"), "A", repeat, false, autoplay);
+                        if (hint) q.setPendingNext(t("C"));
+                        boolean predicted = q.needsRadio();
+                        PlaybackQueue.Track peeked = q.peekNext();
+                        PlaybackQueue.Result r = q.consumeNext();
+                        String label = repeat + " autoplay=" + autoplay + " next=" + next + " hint=" + hint;
+                        assertEquals(label, r.outcome == PlaybackQueue.Outcome.RADIO, predicted);
+                        if (peeked != null) assertEquals(label, peeked.trackId, r.track.trackId);
+                    }
+                }
+            }
+        }
+    }
+
+    /** Autoplay keeps matching the song the user chose, not its own last pick. */
+    @Test
+    public void radioAnchorFollowsChosenSongsOnly() {
+        PlaybackQueue q = new PlaybackQueue();
+        q.setContext(list("B"), list("A", "B"), "A", "none", false, true);
+        q.setRadioAnchor(t("A"));
+
+        q.consumeNext();
+        assertEquals("a playlist song is a choice", "B", q.getRadioAnchor().trackId);
+        q.setPendingNext(t("radio1"));
+        q.consumeNext();
+        assertEquals("B", q.getRadioAnchor().trackId);
+        q.adoptExternal(t("radio2"));
+        assertEquals("radio2", q.getCurrentTrackId());
+        assertEquals("B", q.getRadioAnchor().trackId);
+    }
 }

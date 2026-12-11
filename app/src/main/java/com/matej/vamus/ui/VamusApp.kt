@@ -165,6 +165,7 @@ fun VamusApp(
                         downloadingIds = downloadingIds,
                         onNavigate = { viewModel.navigateTo(it) },
                         onPlayTrack = { t, ctx -> viewModel.audio.playTrack(t, contextTracks = ctx) },
+                        onPlaySingle = { t, list -> viewModel.audio.playSingle(t, list) },
                         onTrackLongPress = { viewModel.openTrackContext(it) },
                         onToggleLike = toggleLike,
                         onSwipeToQueue = {
@@ -186,7 +187,7 @@ fun VamusApp(
                         onQueryChange = { viewModel.updateSearchQuery(it) },
                         onSearchSubmit = { viewModel.performSearch(it) },
                         onTabChange = { viewModel.setSearchTab(it) },
-                        onPlayTrack = { t, ctx -> viewModel.audio.playTrack(t, contextTracks = ctx) },
+                        onPlayTrack = { t, list -> viewModel.audio.playSingle(t, list) },
                         onTrackLongPress = { viewModel.openTrackContext(it) },
                         onToggleLike = toggleLike,
                         onSwipeToQueue = {

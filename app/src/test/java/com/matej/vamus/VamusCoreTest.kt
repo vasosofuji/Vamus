@@ -247,4 +247,29 @@ class VamusCoreTest {
         }
         assertEquals(CrossfadeCurve.EQUAL_POWER, CrossfadeCurve.fromWire(99))
     }
+
+    @Test
+    fun cloudSyncKeepsWhatWasJustPlayedOnTop() {
+        fun t(id: String) = Track(id = id, title = id, artist = "x")
+        val base = CloudSyncState(recentlyPlayed = listOf(t("a"), t("b")))
+        val playedHere = CloudSyncState(recentlyPlayed = listOf(t("new"), t("a"), t("b")))
+        val playedThere = CloudSyncState(recentlyPlayed = listOf(t("other"), t("a"), t("b")))
+
+        val both = CloudSyncLogic.mergeState(base, playedHere, playedThere).recentlyPlayed.map { it.id }
+        assertEquals("new", both.first())
+        assertTrue("other" in both)
+        val onlyThere = CloudSyncLogic.mergeState(base, base, playedThere).recentlyPlayed.map { it.id }
+        assertEquals(listOf("other", "a", "b"), onlyThere)
+    }
+
+    @Test
+    fun largeArtworkOnlyResizesYouTubeMusicCovers() {
+        fun large(url: String) = Track(id = "i", title = "t", artist = "a", thumbnail = url).artworkLarge
+        assertEquals(
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj",
+            large("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj")
+        )
+        val video = "https://i.ytimg.com/vi/x/hq720.jpg?sqp=-oaymwEXCNUGEOADIAQ&rs=AMzJL3k"
+        assertEquals(video, large(video))
+    }
 }

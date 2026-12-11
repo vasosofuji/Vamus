@@ -8,6 +8,7 @@ import com.matej.vamus.PlaybackQueue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,8 +69,8 @@ class AudioController(
     // Autoplay station. Every radio pick used to seed the next fetch, so the
     // music random-walked away from what the user chose within a few songs.
     // Now one station is built from the last song the user actually picked
-    // (the anchor) and consumed in order; it is only re-seeded when it runs dry.
-    private var radioAnchorId: String? = null
+    // (the anchor, kept in PlaybackQueue so it outlives this controller) and
+    // consumed in order; it is only re-seeded when it runs dry.
     private var radioStationSeedId: String? = null
     private val radioStation = ArrayDeque<Track>()
     private val radioPickIds = LinkedHashSet<String>()
@@ -113,6 +114,7 @@ class AudioController(
             repeatMode = RepeatMode.fromWire(pq.repeat)
         )
         _progress.value = PlaybackProgress(svc.currentPosition.toLong(), svc.duration.toLong())
+        _state.value.history.forEach(::rememberPlayed)
         rememberPlayed(cur)
         prepareNextTrack()
     }
@@ -134,7 +136,7 @@ class AudioController(
         resolveStreamUrl(this),
         title,
         artist,
-        thumbnail
+        artworkLarge
     )
 
     private fun PlaybackQueue.Track.toModelTrack(): Track {
@@ -203,12 +205,11 @@ class AudioController(
         userStore.recordRecentlyPlayed(track)
 
         val settings = userStore.state.value.settings
-        // A skip blends quickly; a full-length fade on every tap feels laggy.
-        val fadeMs = if (quickFade) minOf(settings.crossfadeDurationSec * 1000, 3000)
+        val fadeMs = if (quickFade) minOf(settings.crossfadeDurationSec * 1000, MediaPlaybackService.MAX_SKIP_FADE_MS)
             else settings.crossfadeDurationSec * 1000
         val bridge = PlaybackBridge.getInstance()
         val nativeTrack = track.toNativeTrack()
-        bridge?.updateMetadata(track.title, track.artist, track.thumbnail, durationHintMs)
+        bridge?.updateMetadata(track.title, track.artist, track.artworkLarge, durationHintMs)
         bridge?.publishPlaybackState(true, startPosMs, durationHintMs)
         bridge?.playUri(
             nativeTrack.streamUrl,
@@ -219,10 +220,24 @@ class AudioController(
             fadeMs,
             startPosMs
         )
+        // Anything that isn't an autoplay pick is a song the user chose, and
+        // anchors the next autoplay station.
+        if (track.id !in radioPickIds) bridge?.playbackQueue?.setRadioAnchor(nativeTrack)
 
         syncBridgeQueue()
         prepareNextTrack()
         onNowPlayingChanged?.invoke(track, seekToSec, true)
+    }
+
+    /**
+     * A song tapped in a list that isn't an album or playlist (search results,
+     * Recently Played). Queueing the rest of such a list made "autoplay" run
+     * through old plays, or ten covers of the same song, before the radio ever
+     * got a turn. With autoplay off the list is still better than silence.
+     */
+    fun playSingle(track: Track, list: List<Track>) {
+        val autoplay = userStore.state.value.settings.autoplayEnabled
+        playTrack(track, contextTracks = if (autoplay) listOf(track) else list)
     }
 
     fun playList(tracks: List<Track>, startIndex: Int = 0, shuffle: Boolean = false) {
@@ -303,6 +318,8 @@ class AudioController(
             if (cur != null) {
                 scope.launch {
                     val fetched = fetchNextRadioTrack(cur)
+                    // Tapped again, or picked another song, while this loaded.
+                    if (_state.value.currentTrack?.id != cur.id) return@launch
                     if (fetched != null) {
                         playTrack(fetched, isCrossfade = isCrossfade, quickFade = quickFade)
                     } else {
@@ -350,6 +367,7 @@ class AudioController(
     fun cycleRepeatMode() {
         _state.update { it.copy(repeatMode = it.repeatMode.next()) }
         syncBridgeQueue()
+        prepareNextTrack()
     }
 
     fun addToQueue(track: Track) {
@@ -381,11 +399,18 @@ class AudioController(
     fun clearQueue() {
         _state.update { it.copy(queue = emptyList(), nextAutoTrack = null) }
         syncBridgeQueue()
+        prepareNextTrack()
     }
 
     fun syncSettingsToBridge() {
         syncCrossfadePrefs()
+        if (!userStore.state.value.settings.autoplayEnabled) {
+            // Switched off mid-song: the pick already lined up must not play.
+            radioJob?.cancel()
+            _state.update { it.copy(nextAutoTrack = null) }
+        }
         syncBridgeQueue()
+        prepareNextTrack()
     }
 
     private fun syncCrossfadePrefs() {
@@ -393,7 +418,8 @@ class AudioController(
         MediaPlaybackService.setCrossfadePrefs(
             st.crossfadeEnabled,
             st.crossfadeDurationSec * 1000,
-            st.crossfadeCurve.wire
+            st.crossfadeCurve.wire,
+            st.crossfadeOnSkip
         )
     }
 
@@ -421,6 +447,9 @@ class AudioController(
             .map { it.id }
         if (prefetchIds.isNotEmpty()) {
             scope.launch(Dispatchers.IO) {
+                // Let the song that was just tapped resolve alone first: sharing
+                // the phone with two prefetches doubled its start time.
+                delay(1500)
                 api.prefetchTracks(prefetchIds)
             }
         }
@@ -455,9 +484,8 @@ class AudioController(
     }
 
     private suspend fun fetchNextRadioTrack(seed: Track): Track? {
-        val anchorId = radioAnchorId ?: seed.id
-        val anchor = if (anchorId == seed.id) seed else
-            (_state.value.history + userStore.state.value.recentlyPlayed).firstOrNull { it.id == anchorId } ?: seed
+        val queue = PlaybackBridge.getInstance()?.playbackQueue
+        val anchor = queue?.radioAnchor?.toModelTrack() ?: seed
         if (radioStationSeedId != anchor.id) {
             refillStation(anchor)
         }
@@ -465,7 +493,7 @@ class AudioController(
         // Station used up: start a new one from the song playing now, which is
         // still in the same neighbourhood as the original pick.
         if (seed.id != radioStationSeedId) {
-            radioAnchorId = seed.id
+            queue?.setRadioAnchor(seed.toNativeTrack())
             refillStation(seed)
             pickFromStation(seed)?.let { return it }
         }
@@ -510,9 +538,6 @@ class AudioController(
     }
 
     private fun rememberPlayed(track: Track) {
-        // Anything the user picked themselves (not an autoplay pick) anchors
-        // the next autoplay station.
-        if (track.id !in radioPickIds) radioAnchorId = track.id
         playedSessionIds.add(track.id)
         playedTitles.add(normalizeSongTitle(track.title).ifBlank { track.title })
         playedFingerprints.add(getSongFingerprint(track))

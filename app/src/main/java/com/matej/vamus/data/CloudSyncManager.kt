@@ -73,6 +73,14 @@ object CloudSyncLogic {
         return out
     }
 
+    /**
+     * Newest-first lists. [mergeTrackList] lists its last argument first, so a
+     * list changed on this device has to go there: otherwise songs just played
+     * or liked land at the bottom, where the length cap then drops them.
+     */
+    private fun mergeNewestFirst(base: List<Track>, local: List<Track>, remote: List<Track>): List<Track> =
+        if (local != base) mergeTrackList(base, remote, local) else mergeTrackList(base, local, remote)
+
     fun mergePlaylists(base: List<Playlist>, local: List<Playlist>, remote: List<Playlist>): List<Playlist> {
         val baseById = base.associateBy { it.id }
         val localById = local.associateBy { it.id }
@@ -113,9 +121,9 @@ object CloudSyncLogic {
         val b = base ?: CloudSyncState()
         val theme = if (base != null && local.theme != b.theme) local.theme else remote.theme
         return CloudSyncState(
-            likedSongs = mergeTrackList(b.likedSongs, local.likedSongs, remote.likedSongs),
+            likedSongs = mergeNewestFirst(b.likedSongs, local.likedSongs, remote.likedSongs),
             playlists = mergePlaylists(b.playlists, local.playlists, remote.playlists),
-            recentlyPlayed = mergeTrackList(b.recentlyPlayed, local.recentlyPlayed, remote.recentlyPlayed).take(60),
+            recentlyPlayed = mergeNewestFirst(b.recentlyPlayed, local.recentlyPlayed, remote.recentlyPlayed).take(60),
             theme = theme
         )
     }
