@@ -1,8 +1,8 @@
 {
-  "versionCode": 10101,
-  "versionName": "1.1.1",
-  "apkUrl": "https://github.com/vasosofuji/vamus-apk/releases/download/v1.1.1/vamus-1.1.1.apk",
+  "versionCode": 10102,
+  "versionName": "1.1.2",
+  "apkUrl": "https://github.com/vasosofuji/vamus-apk/releases/download/v1.1.2/vamus-1.1.2.apk",
   "sizeBytes": 45132333,
   "mandatory": false,
-  "releaseNotes": "• Crossfade now really blends both songs, including on skip\n• Autoplay stays close to the song you picked, even with the app closed\n• Songs start faster, and playback recovers by itself when the network returns\n• Downloads take seconds instead of minutes\n• Offline songs now survive app updates\n• Better Home recommendations and sharp album covers\n• Streaming tools update themselves daily, so YouTube changes break less"
+  "releaseNotes": "• Autoplay now picks songs the way the desktop app does, so it stays much closer to what you are playing\n• No more mashups, slowed edits or karaoke versions in autoplay\n• The same artist no longer plays twice in a row, and official songs come first\n• Search and Home now use the US catalogue, like the desktop app"
 }
