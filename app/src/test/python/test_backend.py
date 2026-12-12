@@ -168,5 +168,27 @@ class IdleConnection(unittest.TestCase):
         self.assertTrue(dropped)
 
 
+class RadioRanking(unittest.TestCase):
+    @staticmethod
+    def c(tid, artist, kind='ATV', dur=200):
+        return {'id': tid, 'durationInSec': dur, 'channel': {'name': artist}}, 'MUSIC_VIDEO_TYPE_' + kind
+
+    def ids(self, *cands):
+        return [t['id'] for t in app._rank_radio(list(cands))]
+
+    def test_order_artist_spread_and_uploads(self):
+        c = self.c
+        self.assertEqual(self.ids(
+            c('a1', 'A'), c('a2', 'a'), c('a3', 'A'), c('video', 'V', 'OMV'), c('long', 'L', dur=500),
+            c('b1', 'B'), c('upload', 'U', 'UGC')), ['a1', 'b1', 'a2', 'long', 'video'])
+        self.assertEqual(self.ids(c('upload', 'U', 'UGC'), c('x', 'X')), ['x', 'upload'])
+
+    def test_slop_is_dropped_unless_the_seed_is_slop(self):
+        self.assertTrue(app._is_radio_slop('Song (Slowed + Reverb)', 'X', 'Song Y'))
+        self.assertTrue(app._is_radio_slop('A x B (Mashup)', 'X', 'Song Y'))
+        self.assertFalse(app._is_radio_slop('Song (slowed)', 'X', 'Other (Slowed) Y'))
+        self.assertFalse(app._is_radio_slop('Slow Dancing', 'X', 'Song Y'))
+
+
 if __name__ == '__main__':
     unittest.main()

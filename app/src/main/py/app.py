@@ -380,7 +380,9 @@ def get_ytmusic():
         with _ytmusic_lock:
             if _ytmusic_singleton is None:
                 from ytmusicapi import YTMusic
-                _ytmusic_singleton = YTMusic(requests_session=_ytmusic_session())
+                # US like the desktop app: the region decides what a song's
+                # station contains, and the two apps shared barely half of it.
+                _ytmusic_singleton = YTMusic(requests_session=_ytmusic_session(), location='US')
     return _ytmusic_singleton
 
 
@@ -2277,6 +2279,61 @@ assert _length_to_seconds('3:35') == 215 and _length_to_seconds('1:02:03') == 37
 assert _length_to_seconds('') == 0 and _length_to_seconds(None) == 0
 
 
+# The rules below mirror desktop/src-tauri/src/{filter,radio}.rs; keep them in
+# step so both apps pick the same songs.
+_RADIO_SLOP_RES = [re.compile(p, re.IGNORECASE) for p in (
+    r'\b(?:slowed(?:\s*(?:\+|and|&)\s*reverb)?|reverb\s+version)\b',
+    r'\b(?:sped\s*up|speed\s*up|speedup|nightcore|daycore)\b',
+    r'\b(?:8d\s*audio|3d\s*audio|bass\s*boosted|bassboosted)\b',
+    r'\b(?:karaoke|backing\s*track|instrumental\s*cover|sing[\s\-]*along)\b',
+    r'\b(?:type\s*beat|free\s*beat|free\s+for\s+profit)\b',
+    r'\b(?:piano\s+cover|guitar\s+cover|violin\s+cover|drum\s+cover|8[\-\s]?bit|chiptune|music\s+box|lullaby\s+version)\b',
+    r'\b(?:parody|reaction|interview|podcast|review|tutorial|unboxing|asmr)\b',
+    r'\b(?:\d+\s*hours?|full\s+album|compilation|megamix|non[\-\s]*stop\s+mix)\b',
+    r'\b(?:royalty\s*free|no\s*copyright|copyright\s*free)\b',
+    r'\b(?:sleep\s+music|study\s+music|study\s+beats|relaxing\s+music|background\s+music|rain\s+(?:sounds?|chill\s+beats)|beats\s+(?:for|to)\s+(?:sleep|study|relax)|deep\s+focus)\b',
+    r'\bmashup\b',
+)]
+
+
+def _is_radio_slop(title, artist, seed_text):
+    """Slowed/karaoke/mashup style uploads, unless the seed is one itself."""
+    text = '%s %s' % (title, artist)
+    return any(r.search(text) and not r.search(seed_text) for r in _RADIO_SLOP_RES)
+
+
+def _rank_radio(candidates, limit=25, max_per_artist=2):
+    """Order (track, video_type) pairs the way the desktop app does.
+
+    Official audio of normal length first, station order otherwise. No artist
+    twice in a row or more than max_per_artist times. User uploads only fill in
+    when the station has hardly anything official.
+    """
+    def score(item):
+        track, kind = item
+        kind_score = {'MUSIC_VIDEO_TYPE_ATV': 60, 'MUSIC_VIDEO_TYPE_OMV': 40}.get(kind, 15)
+        return kind_score + (10 if 120 <= track['durationInSec'] <= 360 else 0)
+
+    official = [c for c in candidates if c[1] != 'MUSIC_VIDEO_TYPE_UGC']
+    uploads = [c for c in candidates if c[1] == 'MUSIC_VIDEO_TYPE_UGC']
+    pool = sorted(official, key=score, reverse=True)
+    if len(pool) < 4:
+        pool += uploads
+    pool = [t for t, _ in pool]
+
+    out, counts, last = [], {}, None
+    while pool and len(out) < limit:
+        allowed = [t for t in pool if counts.get(t['channel']['name'].casefold(), 0) < max_per_artist]
+        if not allowed:
+            break
+        pick = next((t for t in allowed if t['channel']['name'].casefold() != last), allowed[0])
+        pool.remove(pick)
+        last = pick['channel']['name'].casefold()
+        counts[last] = counts.get(last, 0) + 1
+        out.append(pick)
+    return out
+
+
 @app.route('/api/radio')
 @rate_limited('metadata')
 # The exclusions are part of the key: without them a cached station kept
@@ -2339,28 +2396,28 @@ def api_radio():
     # --- Primary: ytmusicapi watch playlist (true YT Music Radio algorithm) ---
     try:
         yt = get_ytmusic()
-        # radio=True is YT Music's "Start radio" station for the song (RDAMVM).
-        watch = yt.get_watch_playlist(videoId=video_id, limit=50, radio=True)
+        # RDAMVM is YT Music's "Start radio" station for the song. Asked for by
+        # playlist id, like the desktop app: radio=True reshuffles it each time.
+        watch = yt.get_watch_playlist(videoId=video_id, playlistId='RDAMVM' + video_id, limit=50)
         tracks_raw = watch.get('tracks', [])
+        candidates = []
 
         for t in tracks_raw:
             vid = t.get('videoId')
             if not vid or vid in seen_ids:
                 continue
-            # User uploads (lyric videos, covers, edits) and podcast episodes
-            # are what made autoplay feel random; keep official releases.
-            if t.get('videoType') in ('MUSIC_VIDEO_TYPE_UGC', 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE'):
+            if t.get('videoType') == 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE':
                 continue
             dur_s = t.get('duration_seconds') or _length_to_seconds(t.get('length'))
-            # Skips intros/skits and hour-long mixes; long album cuts stay.
-            if dur_s and (dur_s < 60 or dur_s > 900):
+            # Skips intros/skits and long mixes.
+            if dur_s and (dur_s < 60 or dur_s > 600):
                 continue
 
             t_title = t.get('title', '') or ''
             t_artists = t.get('artists', [])
             t_artist = t_artists[0].get('name') if t_artists else 'Unknown Artist'
             t_artist_id = t_artists[0].get('id') if t_artists else None
-            if _is_ai_music(t_title, t_artist):
+            if _is_ai_music(t_title, t_artist) or _is_radio_slop(t_title, t_artist, title + ' ' + artist):
                 continue
 
             # Deduplication by smart fingerprint
@@ -2382,7 +2439,7 @@ def api_radio():
             elif isinstance(th, dict):
                 thumb = th.get('url', '')
 
-            results.append({
+            candidates.append(({
                 'id': vid,
                 'title': t_title,
                 'url': f'https://music.youtube.com/watch?v={vid}',
@@ -2391,12 +2448,11 @@ def api_radio():
                 'durationInSec': dur_s or 0,
                 'artistId': t_artist_id,
                 'channel': {'name': t_artist},
-            })
-            if len(results) >= 25:
-                break
+            }, t.get('videoType')))
 
+        results = _rank_radio(candidates)
         if len(results) >= 5:
-            return jsonify(results[:25])
+            return jsonify(results)
     except Exception as e:
         print("ytmusicapi radio failed, falling back to thematic search:", e)
 

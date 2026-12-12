@@ -513,11 +513,12 @@ class AudioController(
 
     /**
      * Next station song that isn't junk and hasn't been heard recently.
-     * Songs already played this session are never repeated; songs from the
-     * saved Recently Played list are only used once nothing fresh is left.
+     * Songs already played this session are never repeated. The last few from
+     * before a restart wait until nothing else is left; skipping the whole
+     * saved list threw out the closest matches of artists played often.
      */
     private fun pickFromStation(seed: Track): Track? {
-        val recent = userStore.state.value.recentlyPlayed
+        val recent = userStore.state.value.recentlyPlayed.take(20)
         val recentIds = recent.mapTo(HashSet()) { it.id }
         val recentPrints = recent.mapTo(HashSet()) { getSongFingerprint(it) }
         val usable = radioStation.filter { cand ->

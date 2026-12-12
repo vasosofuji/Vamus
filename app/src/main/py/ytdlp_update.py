@@ -89,7 +89,7 @@ def update(root, current, log, get=requests.get):
     """Download the latest release for the next start. Returns its version or None."""
     os.makedirs(root, exist_ok=True)
     stamp = os.path.join(root, 'checked')
-    if os.path.exists(stamp) and 0 <= time.time() - os.path.getmtime(stamp) < CHECK_EVERY:
+    if os.path.exists(stamp) and abs(time.time() - os.path.getmtime(stamp)) < CHECK_EVERY:
         return None
     meta = get(PYPI_URL, timeout=15).json()
     with open(stamp, 'w'):
